@@ -6,24 +6,24 @@ editor: visual
 ---
 
 Tests whether Prov-GigaPath embeddings carry prognostic and molecular signal
-after within-cancer site correction (02). Raw embeddings are analysed
-alongside corrected ones, so the effect of correction is visible.
+after within-cancer site correction (02). Raw embeddings are analysed alongside
+corrected ones, so the effect of correction is visible.
 
 Inputs: `embed_corrected_by_cancer.rds`, `embed_raw_by_cancer.rds`,
 `meta_corrected_by_cancer.rds`, `omics_by_cancer.rds`
 
 Outputs: `surv_all.rds`, `gsva_scores_by_cancer.rds`, `clin_vars_by_cancer.rds`
-(all used in 05), `pathway_results.rds`, `cindex_summary.rds`,
-`oof_risk_scores.rds`, `Table3_1_full.xlsx`
+(used in 05), `pathway_results.rds`, `cindex_summary.rds`, `oof_risk_scores.rds`,
+`TableS3_6_full.xlsx`, figures in `figures/`
 
-| Output |
+| Output | Question |
 |---|---|
-| Figure 3.1 | Did site correction change which dimensions predict survival? |
-| Table 3.1 | Which prognostic dimensions track which Hallmark pathways? |
-| Table 3.2 | Does the slide alone predict survival at unseen sites, and how close to clinical variables? |
-| Table 3.3 | Does the slide add prognostic information beyond age, stage and grade? |
-| Figure 3.2 | What biology characterises patients the slide model calls high-risk? |
-| Tables S3.1 to S3.4, Figure S3.1 | Dimension counts, site signal, replication across cancers, random vs site-held-out folds |
+| **Figure 3** | Does the corrected slide predict survival at unseen sites (A), and add to clinical variables (B)? |
+| **Figure 4** | Which pathways mark high-risk patients, with and without purity adjustment (A), and which pathways does the slide encode beyond random gene sets (B)? |
+| Tables S3.1-S3.2 | C-index in full; random vs site-held-out folds |
+| Table S3.3 | Pathway prediction counts, with purity adjustment |
+| Figure S3.1 | Pathways vs risk in all patients (no purity subset) |
+| Figures S3.2-S3.3, Tables S3.4-S3.6 | Per-dimension analysis: effect of correction, counts, site signal, cross-cancer consistency, dimension-pathway links |
 
 ## Libraries
 
@@ -36,15 +36,19 @@ library(glmnet)      # elastic-net Cox (4.1 or later, for Surv responses)
 library(GSVA)        # ssGSEA pathway scores
 library(msigdbr)     # Hallmark gene sets
 library(ggplot2)     # figures
+library(patchwork)   # multi-panel figures
 library(gt)          # tables
-library(writexl)     # Excel export of the full Table 3.1
+library(writexl)     # Excel export of Table S3.6
 library(dplyr)       # loaded last so its verbs are not masked
+# TCGAbiolinks must be installed (purity data); it is not attached
 ```
 
 ## Load data
 
 ```{r load}
 data_dir <- "data"
+fig_dir  <- "figures"
+dir.create(fig_dir, showWarnings = FALSE)
 
 embed_corrected_by_cancer <- readRDS(file.path(data_dir, "embed_corrected_by_cancer.rds"))
 embed_raw_by_cancer       <- readRDS(file.path(data_dir, "embed_raw_by_cancer.rds"))
@@ -167,72 +171,54 @@ get_survival_coefficients <- function(embed_mat, meta_df, time_col = "time",
   res[!is.na(res$FDR) & res$FDR <= fdr_thresh, , drop = FALSE]
 }
 
-# ---- GSVA Hallmark scores, correlated with every embedding dimension ----
-# No log transform: ssGSEA ranks genes within each sample, so the scores are
-# identical on the raw or log scale.
-get_gsva_pathway <- function(rna_mat, embed_mat, max_na_frac = 0.2) {
+# ---- RNA preparation and GSVA ----
 
-  common <- intersect(colnames(rna_mat), rownames(embed_mat))    # patients with both
-  if (length(common) < 10) return(NULL)
-  rna   <- as.matrix(rna_mat[, common, drop = FALSE])
-  embed <- embed_mat[common, , drop = FALSE]
-
-  # Patients with no expression at all would inflate every gene's missingness
-  rna <- rna[, colMeans(is.na(rna)) < 1, drop = FALSE]
-  if (ncol(rna) < 10) { message("Only ", ncol(rna), " patients with expression data"); return(NULL) }
-
-  keep_g <- rowMeans(is.na(rna)) <= max_na_frac                  # drop mostly-missing genes
-  keep_g[is.na(keep_g)] <- FALSE
-  rna <- rna[keep_g, , drop = FALSE]
-  if (nrow(rna) == 0) { message("No genes below the missingness threshold"); return(NULL) }
-
-  keep_p <- colMeans(is.na(rna)) <= max_na_frac                  # drop mostly-missing patients
-  keep_p[is.na(keep_p)] <- FALSE
-  if (sum(keep_p) < 10) { message("Only ", sum(keep_p), " patients below the threshold"); return(NULL) }
-  rna <- rna[, keep_p, drop = FALSE]
-
-  # Impute scattered NAs with the gene median (one NA corrupts a patient's ranking)
-  if (anyNA(rna)) {
+# Patients/genes with too many NAs removed, scattered NAs median-imputed,
+# constant genes dropped. Used for both the Hallmark and the random-set scores.
+prep_rna <- function(rna, max_na_frac = 0.2) {
+  rna <- as.matrix(rna)
+  rna <- rna[, colMeans(is.na(rna)) < 1, drop = FALSE]            # drop patients with no RNA
+  rna <- rna[rowMeans(is.na(rna)) <= max_na_frac, , drop = FALSE] # drop mostly-missing genes
+  rna <- rna[, colMeans(is.na(rna)) <= max_na_frac, drop = FALSE] # drop mostly-missing patients
+  if (anyNA(rna)) {                                               # impute scattered gaps with the gene median
     med <- apply(rna, 1, median, na.rm = TRUE)
     idx <- which(is.na(rna), arr.ind = TRUE)
     rna[idx] <- med[idx[, "row"]]
-    rna <- rna[!is.na(rowSums(rna)), , drop = FALSE]
   }
+  sds <- apply(rna, 1, sd)
+  rna[!is.na(sds) & sds > 0, , drop = FALSE]                      # constant genes carry no rank information
+}
 
-  gene_sd <- apply(rna, 1, sd)                                   # constant genes carry no rank information
-  rna <- rna[!is.na(gene_sd) & gene_sd > 0, , drop = FALSE]
+# Hallmark gene sets (symbol lists), shared by GSVA and the random-set baseline
+hallmark <- msigdbr(species = "Homo sapiens", collection = "H") %>% split(.$gs_name)
+hallmark <- lapply(hallmark, function(x) unique(x$gene_symbol))
 
-  embed <- embed[intersect(rownames(embed), colnames(rna)), , drop = FALSE]  # realign patients
-  rna   <- rna[, rownames(embed), drop = FALSE]
+# ssGSEA Hallmark scores, then Spearman correlation with every embedding dimension.
+# No log transform: ssGSEA ranks genes within each sample.
+get_gsva_pathway <- function(rna_mat, embed_mat) {
+  rna <- prep_rna(rna_mat[, intersect(colnames(rna_mat), rownames(embed_mat)), drop = FALSE])
   if (nrow(rna) < 500 || ncol(rna) < 10) {
     message("Too few genes or patients: ", nrow(rna), " genes, ", ncol(rna), " patients"); return(NULL)
   }
   message("GSVA on ", nrow(rna), " genes x ", ncol(rna), " patients")
 
-  hallmark <- msigdbr(species = "Homo sapiens", collection = "H") %>% split(.$gs_name)
-  hallmark <- lapply(hallmark, function(x) unique(x$gene_symbol))   # pathway -> gene symbols
-
-  gsva_scores <- tryCatch({
-    param <- GSVA::ssgseaParam(exprData = rna, geneSets = hallmark)
-    GSVA::gsva(param, verbose = FALSE)
-  }, error = function(e) { message("GSVA failed: ", conditionMessage(e)); NULL })
+  gsva_scores <- tryCatch(GSVA::gsva(GSVA::ssgseaParam(exprData = rna, geneSets = hallmark), verbose = FALSE),
+                          error = function(e) { message("GSVA failed: ", conditionMessage(e)); NULL })
   if (is.null(gsva_scores)) return(NULL)
 
   pathway_scores <- t(gsva_scores)                               # patients x pathways
-  common2 <- intersect(rownames(embed), rownames(pathway_scores))
-
-  cor_mat <- suppressWarnings(cor(embed[common2, , drop = FALSE],
-                                  pathway_scores[common2, , drop = FALSE],
+  pts <- rownames(pathway_scores)
+  cor_mat <- suppressWarnings(cor(embed_mat[pts, , drop = FALSE], pathway_scores,
                                   method = "spearman", use = "pairwise.complete.obs"))
 
   out <- as.data.frame(cor_mat) %>%
     rownames_to_column("Embedding_Feature") %>%
     pivot_longer(-Embedding_Feature, names_to = "Pathway", values_to = "Correlation") %>%
     filter(!is.na(Correlation)) %>%
-    mutate(P       = spearman_p(Correlation, length(common2)),
+    mutate(P       = spearman_p(Correlation, length(pts)),
            FDR_cor = p.adjust(P, method = "BH"))                 # BH over all dimension x pathway pairs
 
-  attr(out, "scores") <- pathway_scores                          # reused in Figure 3.2 and 05
+  attr(out, "scores") <- pathway_scores                          # reused in Figure 4 and 05
   out
 }
 
@@ -369,95 +355,87 @@ boot_perf <- function(time, event, lp_by_model, folds, B = 500, seed = 1) {
     cfun(sample.int(length(time), replace = TRUE))))
   list(est = est, boot = bs)
 }
-```
 
-# Per-dimension analysis
+# ---- Purity adjustment ----
 
-## Survival associations of each dimension
-
-All 768 dimensions are tested in both versions, on the same patients.
-
-```{r survival}
-run_cox <- function(E, m, label, cc) {
-  r <- get_survival_coefficients(E, m, fdr_thresh = 1)           # keep every dimension
-  if (is.null(r)) return(NULL)
-  r$Correction <- label
-  r$Cancer     <- cc
-  r
+# Spearman correlation of x and y after removing the rank-linear effect of z.
+# Its P comes from spearman_p(r, n - 1): one extra degree of freedom is used by z.
+partial_spearman <- function(x, y, z) {
+  rx <- resid(lm(rank(x) ~ rank(z)))                             # x with purity removed
+  ry <- resid(lm(rank(y) ~ rank(z)))                             # y with purity removed
+  cor(rx, ry)
 }
 
-surv_all <- bind_rows(lapply(main_cancers, function(cc) {
-  cat(cc, "- survival\n")
-  pts <- Reduce(intersect, list(rownames(embed_corrected[[cc]]),
-                                rownames(embed_raw[[cc]]), rownames(meta[[cc]])))
-  bind_rows(
-    run_cox(embed_raw[[cc]][pts, , drop = FALSE],       meta[[cc]], "Raw",    cc),
-    run_cox(embed_corrected[[cc]][pts, , drop = FALSE], meta[[cc]], "ComBat", cc))
-}))
+# Remove the linear effect of purity from every pathway score. Coefficients are
+# estimated on training rows only and applied to test rows.
+resid_on <- function(Ytr, Yte, ptr, pte) {
+  B <- coef(lm(Ytr ~ ptr))                                       # 2 x pathways: intercept, slope
+  list(tr = Ytr - cbind(1, ptr) %*% B,                           # training residuals
+       te = Yte - cbind(1, pte) %*% B)                           # test residuals, training coefficients
+}
 
-surv_results <- surv_all %>% filter(!is.na(FDR), FDR < fdr_thresh)   # significant dimensions
+# ---- Pathway prediction from the embedding (Figure 4B) ----
+
+# Out-of-fold predictions of all gene-set scores from the embedding, site-held-out.
+# family = "mgaussian" fits all sets in one ridge model with a shared penalty.
+# adj = purity vector to regress out of the targets within each training fold.
+fit_oof <- function(X, Y, site, adj = NULL, k, R, alpha) {
+  dn   <- list(rownames(Y), colnames(Y), NULL)
+  pred <- array(NA_real_, c(nrow(Y), ncol(Y), R), dimnames = dn)
+  obs  <- pred
+
+  for (r in seq_len(R)) {
+    set.seed(2000 + r)                                           # same seeds as the C-index CV
+    folds <- site_folds(site, k)
+
+    for (fk in sort(unique(folds))) {
+      te  <- folds == fk; tr <- !te                              # test = whole held-out sites
+      Ytr <- Y[tr, , drop = FALSE]; Yte <- Y[te, , drop = FALSE]
+      if (!is.null(adj)) {                                       # remove purity from the targets
+        rr  <- resid_on(Ytr, Yte, adj[tr], adj[te])
+        Ytr <- rr$tr; Yte <- rr$te
+      }
+      cv <- cv.glmnet(X[tr, , drop = FALSE], Ytr, family = "mgaussian", alpha = alpha,
+                      nfolds = 5, standardize.response = TRUE)   # inner random folds only choose lambda
+      p  <- predict(cv, newx = X[te, , drop = FALSE], s = "lambda.min")  # test x sets x 1
+      pred[te, , r] <- matrix(p, nrow = sum(te))
+      obs[te, , r]  <- Yte
+    }
+  }
+  list(pred = pred, obs = obs)
+}
+
+# Spearman rho between predicted and observed per gene set, averaged over repeats
+rho_fun <- function(run, idx) {
+  P <- dim(run$pred)[2]; R <- dim(run$pred)[3]
+  rowMeans(sapply(seq_len(R), function(r)
+    vapply(seq_len(P), function(p)
+      cor(run$pred[idx, p, r], run$obs[idx, p, r], method = "spearman", use = "complete.obs"),
+      numeric(1))))
+}
+
+# ---- Plotting ----
+
+# Pathway x cancer heatmap of Spearman rho, * where FDR < 0.05 (Figures 4A and S3.1)
+heat_plot <- function(df) {
+  lim <- max(abs(df$rho), na.rm = TRUE)
+  ggplot(df, aes(Cancer, Pathway, fill = rho)) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = ifelse(FDR < 0.05, "*", "")), vjust = 0.75, size = 4) +
+    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
+                         limits = c(-lim, lim), name = "Spearman ρ") +
+    labs(x = NULL, y = NULL) +
+    theme_minimal(base_size = 10) +
+    theme(panel.grid = element_blank(), legend.position = "bottom")
+}
 ```
 
-## Figure 3.1 Effect of correction on per-dimension survival associations
-
-**Purpose:** shows whether site correction changed which dimensions predict survival.
-**How to read:** each point is one dimension. r close to 1 means correction
-kept the direction and size of most survival effects. Dimensions marked "Lost
-after correction" should have high site R2 (yellow), meaning their
-association was partly driven by site.
-
-```{r fig3_1, fig.width=13, fig.height=4.5}
-site_r2_df <- bind_rows(lapply(main_cancers, function(cc) {
-  m   <- meta[[cc]]
-  pts <- intersect(rownames(embed_corrected[[cc]]), rownames(m))
-  pts <- pts[!is.na(m[pts, "TSS.Grouped"])]
-  E   <- as.matrix(embed_raw[[cc]][pts, , drop = FALSE])
-  data.frame(Cancer = cc, Feature = colnames(E),
-             Site_R2 = site_adj_r2(E, m[pts, "TSS.Grouped"]))    # how much each dimension tracks site
-}))
-
-dim_df <- surv_all %>%
-  select(Cancer, Feature, Correction, LogHR, FDR) %>%
-  pivot_wider(names_from = Correction, values_from = c(LogHR, FDR)) %>%
-  left_join(site_r2_df, by = c("Cancer", "Feature")) %>%
-  mutate(Status = case_when(
-           FDR_Raw < fdr_thresh & FDR_ComBat < fdr_thresh ~ "Significant in both",
-           FDR_Raw < fdr_thresh                           ~ "Lost after correction",
-           FDR_ComBat < fdr_thresh                        ~ "Gained after correction",
-           TRUE                                           ~ "Neither"),
-         Cancer = factor(Cancer, levels = main_cancers))
-
-r_lab <- dim_df %>%
-  group_by(Cancer) %>%
-  summarise(r = cor(LogHR_Raw, LogHR_ComBat, use = "complete.obs"), .groups = "drop") %>%
-  mutate(label = sprintf("r = %.2f", r))
-
-ggplot(dim_df, aes(LogHR_Raw, LogHR_ComBat)) +
-  geom_hline(yintercept = 0, colour = "grey85") +
-  geom_vline(xintercept = 0, colour = "grey85") +
-  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey50") +
-  geom_point(data = filter(dim_df, Status == "Neither"),
-             aes(colour = Site_R2), size = 0.8, alpha = 0.5) +
-  geom_point(data = filter(dim_df, Status != "Neither"),
-             aes(colour = Site_R2, shape = Status), size = 2) +
-  geom_text(data = r_lab, aes(x = -Inf, y = Inf, label = label),
-            hjust = -0.15, vjust = 1.4, size = 3.2, inherit.aes = FALSE) +
-  facet_wrap(~ Cancer, nrow = 1) +
-  scale_colour_viridis_c(name = "Site adj. R²\n(raw)", limits = c(0, NA), oob = scales::squish) +
-  scale_shape_manual(values = c("Significant in both" = 16,
-                                "Lost after correction" = 4,
-                                "Gained after correction" = 17)) +
-  labs(title = "Figure 3.1 Effect of site correction on per-dimension survival associations",
-       x = "log HR per SD, raw embedding", y = "log HR per SD, corrected embedding",
-       shape = paste0("FDR < ", fdr_thresh)) +
-  theme_minimal(base_size = 11) +
-  theme(legend.position = "bottom", panel.grid.minor = element_blank())
-```
+# Analyses
 
 ## GSVA pathway scores
 
 Hallmark activity per patient from RNA-seq, correlated with every corrected
-embedding dimension. The patient-level scores are reused in Figure 3.2 and 05.
+embedding dimension. The patient-level scores are reused in Figure 4 and 05.
 
 ```{r gsva}
 gsva_scores_by_cancer <- list()
@@ -479,72 +457,18 @@ pathway_results <- bind_rows(pathway_list)
 cat("Pathway correlations for", length(pathway_list), "cancers\n")
 ```
 
-## Table 3.1 Survival-associated dimensions and correlated pathways
-
-**Purpose:** links the prognostic image dimensions to transcriptional programmes.
-**How to read:** each row is a dimension associated with survival after
-correction, followed by the Hallmark pathways it correlates with most
-strongly. Pathways that recur across rows (for example proliferation or
-immune programmes) are the biological themes to name in the text. Rows with no
-pathway are prognostic dimensions not explained by Hallmark activity. The full
-list is in `Table3_1_full.xlsx`.
-
-```{r table3_1}
-# Only correlations passing FDR are attached
-sig_paths <- pathway_results %>%
-  filter(FDR_cor < 0.05) %>%
-  select(Cancer, Feature = Embedding_Feature, Pathway, Correlation, FDR_cor)
-
-dim_pathways <- surv_results %>%
-  filter(Correction == "ComBat") %>% select(-Correction) %>%      # corrected embeddings only
-  left_join(sig_paths, by = c("Cancer", "Feature")) %>%
-  group_by(Cancer, Feature) %>%
-  arrange(desc(abs(Correlation)), .by_group = TRUE) %>%
-  mutate(Rank = row_number()) %>%                                 # 1 = strongest pathway
-  ungroup()
-
-write_xlsx(dim_pathways, file.path(data_dir, "Table3_1_full.xlsx"))
-
-tab3_1 <- dim_pathways %>%
-  filter(Rank <= 2) %>%                                           # two strongest pathways per dimension
-  mutate(Path_txt = ifelse(is.na(Pathway), NA_character_,
-                           sprintf("%s (%.2f)", clean_pw(Pathway), Correlation))) %>%
-  select(Cancer, Feature, HR, CI_low, CI_high, P_value, FDR, Rank, Path_txt) %>%
-  pivot_wider(names_from = Rank, values_from = Path_txt, names_prefix = "Pathway_")
-for (nm in c("Pathway_1", "Pathway_2"))
-  if (!nm %in% names(tab3_1)) tab3_1[[nm]] <- NA_character_
-
-tab3_1 %>%
-  group_by(Cancer) %>%
-  slice_min(FDR, n = 15, with_ties = FALSE) %>%                   # 15 strongest per cancer
-  ungroup() %>%
-  transmute(Cancer, Dimension = sub("slide_feat_", "", Feature),
-            `HR per SD (95% CI)` = sprintf("%.2f (%.2f–%.2f)", HR, CI_low, CI_high),
-            P = fmt_p(P_value), FDR = fmt_p(FDR),
-            `Pathway 1 (ρ)` = Pathway_1, `Pathway 2 (ρ)` = Pathway_2) %>%
-  gt(groupname_col = "Cancer") %>%
-  sub_missing(missing_text = "-") %>%
-  tab_header(title = "Table 3.1 Survival-associated embedding dimensions and correlated Hallmark pathways",
-             subtitle = paste("Corrected embeddings; 15 lowest-FDR dimensions per cancer;",
-                              "pathways shown where the correlation passes FDR < 0.05")) %>%
-  tab_options(table.font.size = 11, heading.align = "center")
-```
-
-# Prognostic value of the whole embedding
-
 ## Cross-validated C-index
 
 For each cancer, three Cox models are compared: clinical variables only (age,
-stage and grade where available), the raw embedding, and the corrected
-embedding (elastic-net Cox on all 768 dimensions). Every risk score comes from
-a model that never saw that patient (5-fold cross-validation, repeated 3
-times). In the **primary, site-held-out** scheme, all patients from a site are
-in the same test fold, so a model cannot benefit from recognising the site.
-Random folds are shown in Table S3.4. 95% CIs come from 500 bootstrap
-resamples of patients. This chunk takes several minutes per cancer; set
-`cv_repeats <- 1` for a first pass.
+stage and grade where available), the raw embedding, and the corrected embedding
+(elastic-net Cox on all 768 dimensions). Every risk score comes from a model
+that never saw that patient (5-fold cross-validation, repeated 3 times). In the
+**primary, site-held-out** scheme, all patients from a site are in the same test
+fold, so a model cannot benefit from recognising the site. 95% CIs come from 500
+bootstrap resamples of patients. This chunk takes several minutes per cancer;
+set `cv_repeats <- 1` for a first pass.
 
-```{r cindex}
+```{r cindex, warning=FALSE}
 cv_k       <- 5     # folds: every patient is tested once per repeat
 cv_repeats <- 3     # repeats with different splits, averaged
 en_alpha   <- 0.5   # elastic net: 0 = ridge, 1 = lasso
@@ -552,7 +476,7 @@ min_deaths <- 20    # cancers with fewer deaths are skipped
 n_boot     <- 500   # bootstrap resamples for the CIs
 
 perf_rows <- list() # one summary row per cancer and fold scheme
-oof_risk  <- list() # one out-of-fold risk score per patient (Table 3.3, Figure 3.2)
+oof_risk  <- list() # one out-of-fold risk score per patient (Figures 3B and 4)
 
 for (cc in main_cancers) {
   m   <- meta[[cc]]
@@ -652,70 +576,13 @@ for (cc in main_cancers) {
 cidx_sum <- bind_rows(perf_rows)
 ```
 
-## Table 3.2 Prognostic value of the slide embedding alone
+## Added value over clinical variables
 
-**Purpose:** asks whether the slide alone predicts survival in patients from
-sites the model never saw, and how close it comes to clinical variables.
-**How to read:** a bold corrected C (CI excludes 0.5) means the slide carries
-prognostic information on its own after site effects are removed. "% of
-clinical discrimination" shows how far the slide goes towards clinical
-staging (100% = equal). "Corrected minus raw" near 0 means correction cost no
-prognostic signal; a positive value means it improved transfer to new sites.
+Each patient's out-of-fold risk score (site-held-out, so not overfit) is added
+to a Cox model of the clinical variables; a likelihood-ratio test asks whether
+it adds information.
 
-```{r table3_2}
-perf_table <- function(df, cv, title) {
-  df %>%
-    filter(CV == cv) %>%
-    mutate(Cancer = factor(Cancer, levels = main_cancers)) %>%
-    arrange(Cancer) %>%
-    transmute(Cancer = as.character(Cancer), Deaths,
-              Clin = fmt_ci(Clinical_C, Clinical_lo, Clinical_hi),
-              Corr = fmt_ci(Corrected_C, Corrected_lo, Corrected_hi),
-              Diff = fmt_ci(Diff, Diff_lo, Diff_hi),
-              Frac = ifelse(is.na(Frac) | Corrected_lo <= 0.5, NA_character_,
-                            sprintf("%.0f%% (%.0f to %.0f%%)", 100 * Frac, 100 * Frac_lo, 100 * Frac_hi)),
-              Raw     = fmt_ci(Raw_C, Raw_lo, Raw_hi),
-              DiffRaw = fmt_ci(DiffRaw, DiffRaw_lo, DiffRaw_hi),
-              Corrected_lo) %>%
-    gt() %>%
-    cols_hide(Corrected_lo) %>%
-    tab_spanner(label = "C-index (95% CI)", columns = c(Clin, Corr)) %>%
-    tab_spanner(label = "Corrected embedding vs clinical", columns = c(Diff, Frac)) %>%
-    tab_spanner(label = "Effect of site correction", columns = c(Raw, DiffRaw)) %>%
-    cols_label(Clin = "Clinical", Corr = "Corrected embedding",
-               Diff = "Difference in C", Frac = "% of clinical discrimination",
-               Raw = "Raw embedding", DiffRaw = "Corrected minus raw") %>%
-    tab_style(style = cell_text(weight = "bold"),
-              locations = cells_body(columns = Corr,
-                                     rows = !is.na(Corrected_lo) & Corrected_lo > 0.5)) %>%
-    sub_missing(missing_text = "-") %>%
-    tab_header(title = title,
-               subtitle = paste0(cv, " ", cv_k, "-fold cross-validation, ", cv_repeats,
-                                 " repeats; elastic-net Cox (alpha = ", en_alpha, ")")) %>%
-    tab_source_note(paste0(
-      "Bold: interval excludes 0.5. % of clinical discrimination = (C_embedding - 0.5) / ",
-      "(C_clinical - 0.5), shown only where both intervals exclude 0.5. ",
-      "Differences are paired (both models scored on the same bootstrap resamples). ",
-      "Clinical: age, stage and grade where available. CIs from ", n_boot,
-      " bootstrap resamples of patients. Cancers with fewer than ", min_deaths,
-      " deaths were not analysed.")) %>%
-    tab_options(table.font.size = 12, heading.align = "center")
-}
-
-perf_table(cidx_sum, "Site-held-out",
-           "Table 3.2 Prognostic value of the slide embedding alone, compared with clinical variables")
-```
-
-## Table 3.3 Added value over clinical variables
-
-**Purpose:** asks whether the slide adds prognostic information beyond age,
-stage and grade.
-**How to read:** each patient's out-of-fold risk score (from Table 3.2's
-site-held-out models, so it is not overfit) is added to a Cox model of the
-clinical variables. A likelihood-ratio P < 0.05 means the embedding carries
-information that clinical staging does not.
-
-```{r table3_3}
+```{r added_value, warning=FALSE}
 lrt_tab <- bind_rows(lapply(names(oof_risk), function(cc) {
   r   <- oof_risk[[cc]]
   pts <- names(r)[!is.na(r)]                                      # patients with a risk score
@@ -723,7 +590,7 @@ lrt_tab <- bind_rows(lapply(names(oof_risk), function(cc) {
   t   <- suppressWarnings(as.numeric(m$time))
   e   <- suppressWarnings(as.numeric(m$event))
   ok  <- complete.cases(t, e) & t > 0
-  Xc  <- build_clinical(m)                                        # same covariates as Table 3.2
+  Xc  <- build_clinical(m)                                        # same covariates as the C-index
   if (is.null(Xc) || sum(e[ok] == 1) < 20) return(NULL)
 
   y  <- Surv(t[ok], e[ok])
@@ -732,81 +599,428 @@ lrt_tab <- bind_rows(lapply(names(oof_risk), function(cc) {
 
   f0 <- coxph(y ~ Xc)                                             # clinical only
   f1 <- coxph(y ~ Xc + rk)                                        # clinical + embedding risk
-  a  <- anova(f0, f1)                                             # likelihood-ratio test
-
+  ci <- exp(confint(f1))["rk", ]
   data.frame(Cancer = cc, n = sum(ok), Deaths = sum(e[ok] == 1),
-             HR = sprintf("%.2f (%.2f–%.2f)", exp(coef(f1)["rk"]),
-                          exp(confint(f1))["rk", 1], exp(confint(f1))["rk", 2]),
-             LRT_P = a[["Pr(>|Chi|)"]][2])
+             HR = exp(coef(f1)[["rk"]]), HR_lo = ci[[1]], HR_hi = ci[[2]],
+             LRT_P = anova(f0, f1)[["Pr(>|Chi|)"]][2])           # likelihood-ratio test
 }))
-
-lrt_tab %>%
-  mutate(LRT_P = fmt_p(LRT_P)) %>%
-  gt() %>%
-  cols_label(HR = "HR per SD of risk score (95% CI)", LRT_P = "Likelihood-ratio P") %>%
-  tab_header(title = "Table 3.3 Added prognostic value of the corrected embedding over clinical variables",
-             subtitle = "Out-of-fold risk score (site-held-out CV) added to a Cox model of age, stage and grade") %>%
-  tab_options(table.font.size = 12, heading.align = "center")
+lrt_tab
 ```
 
-## Figure 3.2 Pathways associated with embedding-predicted risk
+## Tumour purity
 
-**Purpose:** describes the biology of patients the slide model calls high-risk.
-**How to read:** red pathways are more active in higher-risk patients, blue in
-lower-risk patients. A pathway red in several cancers is a shared biological
-reading of what the image model captures. This connects Table 3.2 (the slide
-predicts outcome) with biology.
+Purity is the fraction of cancer cells in the sample that produced the RNA.
+Estimates come from Aran et al. (2015) via TCGAbiolinks. ABSOLUTE (from DNA copy
+number) is used because it is independent of both the RNA and the slide.
 
-```{r fig3_2, fig.width=7, fig.height=10}
+```{r purity}
+data("Tumor.purity", package = "TCGAbiolinks")                   # one row per tumour sample
+
+to_num <- function(x) as.numeric(sub(",", ".", as.character(x))) # safe if stored as text or with decimal commas
+
+purity_pt <- Tumor.purity %>%
+  mutate(Patient = substr(Sample.ID, 1, 12),                     # "TCGA-XX-XXXX": same key as 01
+         Type    = substr(Sample.ID, 14, 15),                    # sample type code
+         ABSOLUTE = to_num(ABSOLUTE)) %>%
+  filter(Type == "01") %>%                                       # primary tumour only, as for the RNA in 01
+  group_by(Patient) %>%
+  summarise(ABSOLUTE = mean(ABSOLUTE, na.rm = TRUE), .groups = "drop") %>%  # average aliquots
+  mutate(ABSOLUTE = ifelse(is.nan(ABSOLUTE), NA, ABSOLUTE))      # all-missing patients become NA
+
+purity <- setNames(purity_pt$ABSOLUTE, purity_pt$Patient)        # ABSOLUTE by patient, NA if absent
+```
+
+## Pathways associated with predicted risk
+
+Spearman correlation of each patient's out-of-fold risk with every Hallmark
+score: in all patients (Figure S3.1), and in the patients with ABSOLUTE purity,
+unadjusted and adjusted (Figure 4A, same patients in both panels).
+
+```{r risk_pathways}
 risk_path <- bind_rows(lapply(names(oof_risk), function(cc) {
-  sc <- gsva_scores_by_cancer[[cc]]                               # patients x Hallmark scores
+  sc <- gsva_scores_by_cancer[[cc]]                              # patients x Hallmark scores
   if (is.null(sc)) return(NULL)
   r   <- oof_risk[[cc]]
-  pts <- intersect(names(r)[!is.na(r)], rownames(sc))            # patients with both
+  pts <- intersect(names(r)[!is.na(r)], rownames(sc))            # all patients with risk and scores
+  pp  <- pts[!is.na(purity[pts])]                                # subset with ABSOLUTE purity
   if (length(pts) < 20) return(NULL)
-  bind_rows(lapply(colnames(sc), function(pw) {
-    ct <- suppressWarnings(cor.test(r[pts], sc[pts, pw], method = "spearman", exact = FALSE))
-    data.frame(Cancer = cc, Pathway = pw, rho = unname(ct$estimate),
-               P = ct$p.value, n = length(pts))
-  })) %>%
-    mutate(FDR = p.adjust(P, method = "BH"))                      # within cancer
+
+  rho_on <- function(p, f = function(s) cor(r[p], s, method = "spearman"))
+    apply(sc[p, , drop = FALSE], 2, f)                           # one rho per pathway
+
+  out <- data.frame(Cancer = cc, Pathway = colnames(sc), n = length(pts), rho = rho_on(pts),
+                    row.names = NULL)
+  out$FDR <- p.adjust(spearman_p(out$rho, length(pts)), method = "BH")      # within cancer
+
+  if (length(pp) >= 20) {
+    out$n_pur        <- length(pp)
+    out$rho_risk_pur <- cor(r[pp], purity[pp], method = "spearman")         # risk vs purity itself
+    out$rho_sub      <- rho_on(pp)                                          # same patients, no adjustment
+    out$rho_adj      <- rho_on(pp, function(s) partial_spearman(r[pp], s, purity[pp]))
+    out$FDR_sub      <- p.adjust(spearman_p(out$rho_sub, length(pp)), method = "BH")
+    out$FDR_adj      <- p.adjust(spearman_p(out$rho_adj, length(pp) - 1), method = "BH")  # one df used by purity
+  }
+  out
 }))
 
-if (nrow(risk_path) > 0) {
-  risk_plot <- risk_path %>%
-    mutate(Pathway = clean_pw(Pathway),
-           Cancer  = factor(Cancer, levels = main_cancers),
-           star    = ifelse(FDR < 0.05, "*", ""))
-  pw_order <- risk_plot %>% group_by(Pathway) %>%
-    summarise(m = mean(rho), .groups = "drop") %>% arrange(m) %>% pull(Pathway)
-  lim <- max(abs(risk_plot$rho))
+# Pathway order for every pathway figure: mean rho across cancers, all patients
+pw_order <- risk_path %>%
+  mutate(Pathway = clean_pw(Pathway)) %>%
+  group_by(Pathway) %>% summarise(m = mean(rho), .groups = "drop") %>%
+  arrange(m) %>% pull(Pathway)
+```
 
-  ggplot(risk_plot, aes(Cancer, factor(Pathway, levels = pw_order), fill = rho)) +
-    geom_tile(colour = "white") +
-    geom_text(aes(label = star), vjust = 0.75, size = 4) +
-    scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B",
-                         limits = c(-lim, lim), name = "Spearman ρ") +
-    labs(title = "Figure 3.2 Hallmark pathways associated with embedding-predicted risk",
-         subtitle = paste("Out-of-fold risk from corrected embeddings (site-held-out CV);",
-                          "positive ρ = higher in higher-risk patients; * FDR < 0.05"),
-         x = NULL, y = NULL) +
-    theme_minimal(base_size = 10) +
-    theme(panel.grid = element_blank())
-} else {
-  cat("No cancers with both a risk score and GSVA scores.\n")
+## Pathway prediction against random gene sets
+
+For each pathway, a ridge model predicts its score from the slide in patients
+from some sites and is tested on sites it never saw. Each Hallmark is compared
+with 200 size-matched random gene sets scored and predicted the same way, which
+measures how much the slide predicts any gene set (broad transcriptional state).
+The run is repeated with all gene-set scores adjusted for ABSOLUTE purity.
+
+```{r pathway_prediction}
+n_rand   <- 200    # random sets per cancer; smallest possible P = 1/201
+pw_alpha <- 0      # ridge: stable with 768 correlated dimensions
+
+# Predict the 50 Hallmarks and the random sets in one model; adjust = TRUE
+# removes ABSOLUTE purity from every gene-set score within training folds
+predict_sets <- function(cc, adjust = FALSE) {
+  m   <- meta[[cc]]
+  rna <- prep_rna(get_assay(omics[[cc]], "RNASeq2GeneNorm"))     # same RNA preparation as the Hallmark scores
+  pts <- Reduce(intersect, list(rownames(embed_corrected[[cc]]), colnames(rna),
+                                rownames(gsva_scores_by_cancer[[cc]]), rownames(m)))
+  pts <- pts[!is.na(m[pts, "TSS.Code"])]                         # site needed for the folds
+  if (adjust) pts <- pts[!is.na(purity[pts])]                    # purity run: patients with ABSOLUTE
+  if (length(pts) < 30) return(NULL)                             # too few patients to cross-validate
+
+  set.seed(42)                                                   # same random sets in both runs
+  sizes <- sample(lengths(hallmark), n_rand, replace = TRUE)     # sizes drawn from Hallmark sizes
+  rsets <- lapply(sizes, function(s) sample(rownames(rna), s))   # random genes
+  names(rsets) <- paste0("RANDOM_", seq_len(n_rand))
+  rscore <- t(GSVA::gsva(GSVA::ssgseaParam(rna[, pts], rsets), verbose = FALSE))  # patients x random sets
+
+  Y   <- cbind(as.matrix(gsva_scores_by_cancer[[cc]][pts, ]), rscore[pts, ])  # 50 Hallmarks + random sets
+  run <- fit_oof(as.matrix(embed_corrected[[cc]][pts, ]), Y, as.character(m[pts, "TSS.Code"]),
+                 adj = if (adjust) purity[pts] else NULL,
+                 k = cv_k, R = cv_repeats, alpha = pw_alpha)
+  data.frame(Cancer = cc, Set = colnames(Y), n = length(pts),
+             rho = rho_fun(run, seq_along(pts)))                 # CV Spearman per gene set
 }
+
+# Compare each Hallmark with the random sets of its cancer
+score_sets <- function(df) {
+  rand <- df %>% filter(grepl("^RANDOM_", Set)) %>%
+    group_by(Cancer) %>%
+    summarise(lo = quantile(rho, 0.05), med = median(rho), hi = quantile(rho, 0.95),
+              rand_rho = list(rho), .groups = "drop")             # null distribution per cancer
+  df %>% filter(!grepl("^RANDOM_", Set)) %>%
+    left_join(rand, by = "Cancer") %>%
+    mutate(P = mapply(function(obs, null) (1 + sum(null >= obs)) / (1 + length(null)),
+                      rho, rand_rho)) %>%                          # share of random sets at least as predictable
+    group_by(Cancer) %>% mutate(FDR = p.adjust(P, method = "BH")) %>% ungroup() %>%
+    select(-rand_rho)
+}
+
+pred_main <- score_sets(bind_rows(lapply(main_cancers, predict_sets)))                  # all patients
+pred_pur  <- score_sets(bind_rows(lapply(main_cancers, predict_sets, adjust = TRUE)))   # purity-adjusted
+```
+
+# Main figures
+
+## Figure 3 Prognostic value of the corrected slide embedding
+
+**How to read:** (A) site-held-out C-index per cancer; an interval clear of 0.5
+means the slide predicts survival at sites the model never saw. Raw vs corrected
+shows what correction cost or gained. (B) hazard ratio per SD of the out-of-fold
+embedding risk score in a Cox model that already contains age, stage and grade;
+HR above 1 with small P means the slide adds information beyond clinical variables.
+
+```{r fig3, fig.width=11, fig.height=4.5}
+model_cols <- c(Clinical = "grey40", `Embedding (raw)` = "#B2182B",
+                `Embedding (corrected)` = "#2166AC")             # raw/corrected colours as Figure 2B
+
+c_df <- cidx_sum %>%
+  filter(CV == "Site-held-out") %>%
+  select(Cancer, matches("^(Clinical|Raw|Corrected)_(C|lo|hi)$")) %>%
+  pivot_longer(-Cancer, names_to = c("Model", ".value"), names_sep = "_") %>%
+  filter(!is.na(C)) %>%
+  mutate(Model  = factor(Model, c("Clinical", "Raw", "Corrected"), names(model_cols)),
+         Cancer = factor(Cancer, rev(main_cancers)))             # first cancer at the top
+
+fig3a <- ggplot(c_df, aes(Cancer, C, colour = Model)) +
+  geom_hline(yintercept = 0.5, linetype = "dashed", colour = "grey60") +   # chance
+  geom_pointrange(aes(ymin = lo, ymax = hi), position = position_dodge(width = 0.6), size = 0.3) +
+  scale_colour_manual(values = model_cols, name = NULL) +
+  scale_x_discrete(drop = FALSE) +
+  coord_flip() +
+  labs(x = NULL, y = "C-index, site-held-out CV (95% CI)") +
+  theme_bw(base_size = 11) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom")
+
+fig3b <- lrt_tab %>%
+  mutate(Cancer = factor(Cancer, rev(main_cancers)),
+         lab    = ifelse(LRT_P < 0.001, "P < 0.001", sprintf("P = %.3f", LRT_P))) %>%
+  ggplot(aes(Cancer, HR)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey60") +     # no added value
+  geom_pointrange(aes(ymin = HR_lo, ymax = HR_hi), colour = "#2166AC", size = 0.3) +
+  geom_text(aes(y = HR_hi, label = lab), hjust = -0.15, size = 3.2) +      # likelihood-ratio P
+  scale_y_log10(expand = expansion(mult = c(0.05, 0.4))) +               # room for the P labels
+  scale_x_discrete(drop = FALSE) +
+  coord_flip() +
+  labs(x = NULL, y = "HR per SD of embedding risk,\nadjusted for clinical variables") +
+  theme_bw(base_size = 11) +
+  theme(panel.grid.minor = element_blank())
+
+fig3 <- fig3a + fig3b + plot_layout(widths = c(1.5, 1)) + plot_annotation(tag_levels = "A")
+fig3
+ggsave(file.path(fig_dir, "Fig3_prognosis.pdf"), fig3, width = 11, height = 4.5)
+```
+
+## Figure 4 Biology captured by the corrected slide embedding
+
+**How to read:** (A) Spearman ρ between embedding-predicted risk and each
+Hallmark score, in patients with ABSOLUTE purity; left unadjusted, right with
+purity removed from both. Red = higher in high-risk patients; * FDR < 0.05. A
+pathway red in both panels is linked to risk beyond tumour fraction (purity does
+not separate stroma from immune cells). (B) how well the slide predicts each
+pathway at held-out sites; grey band = 200 size-matched random gene sets (5th to
+95th percentile, line = median). Filled points are predicted better than random
+sets (FDR < 0.05): the slide carries information specific to that pathway.
+
+```{r fig4, fig.width=16, fig.height=11}
+heat_df <- bind_rows(
+  transmute(risk_path, Cancer, Pathway, rho = rho_sub, FDR = FDR_sub, Version = "Unadjusted"),
+  transmute(risk_path, Cancer, Pathway, rho = rho_adj, FDR = FDR_adj, Version = "Adjusted for purity")) %>%
+  filter(!is.na(rho)) %>%                                        # cancers without purity data
+  mutate(Pathway = factor(clean_pw(Pathway), pw_order),
+         Cancer  = factor(Cancer, main_cancers),
+         Version = factor(Version, c("Unadjusted", "Adjusted for purity")))
+
+fig4a <- heat_plot(heat_df) + facet_wrap(~ Version, nrow = 1)
+
+pred_df <- pred_main %>%
+  mutate(Pathway = factor(clean_pw(Set), pw_order),              # same row order as panel A
+         Cancer  = factor(Cancer, main_cancers),
+         Beyond  = FDR < 0.05)
+band <- distinct(pred_df, Cancer, lo, med, hi)                   # one random-set band per cancer
+
+fig4b <- ggplot(pred_df, aes(rho, Pathway)) +
+  geom_rect(data = band, aes(xmin = lo, xmax = hi, ymin = -Inf, ymax = Inf),
+            inherit.aes = FALSE, fill = "grey88") +              # random-set range
+  geom_vline(data = band, aes(xintercept = med), colour = "grey55") +   # random-set median
+  geom_vline(xintercept = 0, linetype = "dashed", colour = "grey70") +
+  geom_point(aes(fill = Beyond), shape = 21, size = 2, colour = "grey30") +
+  facet_wrap(~ Cancer, nrow = 1) +
+  scale_fill_manual(values = c(`TRUE` = "#B2182B", `FALSE` = "white"),
+                    labels = c(`TRUE` = "Beyond random (FDR < 0.05)", `FALSE` = "Within random range"),
+                    name = NULL) +
+  labs(x = "CV Spearman ρ (predicted vs actual)", y = NULL) +
+  theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(), legend.position = "bottom",
+        axis.text.y = element_blank())                           # pathway names shown in panel A
+
+fig4 <- fig4a + fig4b + plot_layout(widths = c(1, 1.6)) + plot_annotation(tag_levels = "A")
+fig4
+ggsave(file.path(fig_dir, "Fig4_biology.pdf"), fig4, width = 16, height = 11)
 ```
 
 # Supplementary
 
-## Table S3.1 Survival-associated dimension counts
+## Table S3.1 C-index in full
 
-**Purpose:** shows how much prognostic signal is spread across the 768 dimensions.
-**How to read:** compare "Nominal P < 0.05" with "Expected by chance" (5% of
-768). Counts well above chance mean real prognostic signal. FDR counts mostly
-follow the number of deaths, so they should not be compared between cancers.
+**How to read:** bold corrected C = interval excludes 0.5. "% of clinical
+discrimination" shows how far the slide goes towards clinical staging (100% =
+equal). "Corrected minus raw" near 0 means correction cost no prognostic signal.
 
 ```{r tableS3_1}
+cidx_sum %>%
+  filter(CV == "Site-held-out") %>%
+  mutate(Cancer = factor(Cancer, levels = main_cancers)) %>%
+  arrange(Cancer) %>%
+  transmute(Cancer = as.character(Cancer), Deaths,
+            Clin = fmt_ci(Clinical_C, Clinical_lo, Clinical_hi),
+            Corr = fmt_ci(Corrected_C, Corrected_lo, Corrected_hi),
+            Diff = fmt_ci(Diff, Diff_lo, Diff_hi),
+            Frac = ifelse(is.na(Frac) | Corrected_lo <= 0.5, NA_character_,
+                          sprintf("%.0f%% (%.0f to %.0f%%)", 100 * Frac, 100 * Frac_lo, 100 * Frac_hi)),
+            Raw     = fmt_ci(Raw_C, Raw_lo, Raw_hi),
+            DiffRaw = fmt_ci(DiffRaw, DiffRaw_lo, DiffRaw_hi),
+            Corrected_lo) %>%
+  gt() %>%
+  cols_hide(Corrected_lo) %>%
+  tab_spanner(label = "C-index (95% CI)", columns = c(Clin, Corr)) %>%
+  tab_spanner(label = "Corrected embedding vs clinical", columns = c(Diff, Frac)) %>%
+  tab_spanner(label = "Effect of site correction", columns = c(Raw, DiffRaw)) %>%
+  cols_label(Clin = "Clinical", Corr = "Corrected embedding",
+             Diff = "Difference in C", Frac = "% of clinical discrimination",
+             Raw = "Raw embedding", DiffRaw = "Corrected minus raw") %>%
+  tab_style(style = cell_text(weight = "bold"),
+            locations = cells_body(columns = Corr, rows = !is.na(Corrected_lo) & Corrected_lo > 0.5)) %>%
+  sub_missing(missing_text = "-") %>%
+  tab_header(title = "Table S3.1 Prognostic value of the slide embedding compared with clinical variables",
+             subtitle = paste0("Site-held-out ", cv_k, "-fold CV, ", cv_repeats,
+                               " repeats; elastic-net Cox (alpha = ", en_alpha, ")")) %>%
+  tab_source_note(paste0(
+    "% of clinical discrimination = (C_embedding - 0.5) / (C_clinical - 0.5), shown only where both ",
+    "intervals exclude 0.5. Differences are paired (same bootstrap resamples). Clinical: age, stage and ",
+    "grade where available. CIs from ", n_boot, " bootstrap resamples. Cancers with fewer than ",
+    min_deaths, " deaths were not analysed.")) %>%
+  tab_options(table.font.size = 11, heading.align = "center")
+```
+
+## Table S3.2 Random versus site-held-out cross-validation
+
+**How to read:** a model whose C drops from random to site-held-out folds was
+partly relying on site. A larger drop for the raw than the corrected embedding
+shows that site leakage inflates naive performance estimates (see 02).
+
+```{r tableS3_2}
+cidx_sum %>%
+  select(Cancer, CV, matches("^(Clinical|Raw|Corrected)_(C|lo|hi)$")) %>%
+  pivot_longer(-c(Cancer, CV), names_to = c("Model", ".value"), names_sep = "_") %>%
+  filter(!is.na(C)) %>%
+  mutate(txt   = fmt_ci(C, lo, hi),
+         Model = factor(Model, levels = c("Clinical", "Raw", "Corrected"), labels = names(model_cols))) %>%
+  select(Cancer, Model, CV, txt) %>%
+  pivot_wider(names_from = CV, values_from = txt) %>%
+  arrange(factor(Cancer, levels = main_cancers), Model) %>%
+  mutate(Model = as.character(Model)) %>%
+  gt(groupname_col = "Cancer") %>%
+  cols_label(Model = "") %>%
+  tab_spanner(label = "C-index (95% CI)", columns = c(Random, `Site-held-out`)) %>%
+  tab_header(title = "Table S3.2 Random versus site-held-out cross-validation") %>%
+  tab_options(table.font.size = 11, heading.align = "center")
+```
+
+## Table S3.3 Pathway prediction and purity
+
+**How to read:** "Beyond random" counts Hallmarks predicted better than random
+gene sets (Figure 4B); the purity-adjusted count repeats this with all scores
+adjusted for ABSOLUTE purity. ρ(risk, purity) is the correlation of the
+embedding risk score with purity itself.
+
+```{r tableS3_3}
+pred_main %>%
+  group_by(Cancer) %>%
+  summarise(n = first(n), Random_median = first(med),
+            Hallmark_median = median(rho), Beyond = sum(FDR < 0.05), .groups = "drop") %>%
+  left_join(pred_pur %>% group_by(Cancer) %>%
+              summarise(n_pur = first(n), Beyond_pur = sum(FDR < 0.05), .groups = "drop"),
+            by = "Cancer") %>%
+  left_join(distinct(risk_path, Cancer, rho_risk_pur), by = "Cancer") %>%
+  mutate(Cancer = factor(Cancer, main_cancers)) %>% arrange(Cancer) %>%
+  gt() %>%
+  fmt_number(columns = c(Random_median, Hallmark_median, rho_risk_pur), decimals = 2) %>%
+  tab_spanner(label = "All patients", columns = c(n, Random_median, Hallmark_median, Beyond)) %>%
+  tab_spanner(label = "Purity-adjusted", columns = c(n_pur, Beyond_pur)) %>%
+  cols_label(Random_median = "Random sets, median ρ", Hallmark_median = "Hallmarks, median ρ",
+             Beyond = "Beyond random", n_pur = "n", Beyond_pur = "Beyond random",
+             rho_risk_pur = "ρ(risk, purity)") %>%
+  sub_missing(missing_text = "-") %>%
+  tab_header(title = "Table S3.3 Hallmark pathways predicted from the slide beyond random gene sets") %>%
+  tab_options(table.font.size = 11, heading.align = "center")
+```
+
+## Figure S3.1 Pathways associated with predicted risk, all patients
+
+The unadjusted version of Figure 4A using every patient with a risk score and
+RNA-seq, not only those with ABSOLUTE purity.
+
+```{r figS3_1, fig.width=7, fig.height=10}
+figS3_1 <- risk_path %>%
+  mutate(Pathway = factor(clean_pw(Pathway), pw_order), Cancer = factor(Cancer, main_cancers)) %>%
+  heat_plot()
+figS3_1
+ggsave(file.path(fig_dir, "FigS3_1_risk_pathways_all.pdf"), figS3_1, width = 7, height = 10)
+```
+
+## Per-dimension analysis
+
+All 768 dimensions are tested one at a time (univariable Cox, HR per SD) in both
+versions, on the same patients.
+
+```{r survival}
+run_cox <- function(E, m, label, cc) {
+  r <- get_survival_coefficients(E, m, fdr_thresh = 1)           # keep every dimension
+  if (is.null(r)) return(NULL)
+  mutate(r, Correction = label, Cancer = cc)
+}
+
+surv_all <- bind_rows(lapply(main_cancers, function(cc) {
+  cat(cc, "- survival\n")
+  pts <- Reduce(intersect, list(rownames(embed_corrected[[cc]]),
+                                rownames(embed_raw[[cc]]), rownames(meta[[cc]])))
+  bind_rows(
+    run_cox(embed_raw[[cc]][pts, , drop = FALSE],       meta[[cc]], "Raw",    cc),
+    run_cox(embed_corrected[[cc]][pts, , drop = FALSE], meta[[cc]], "ComBat", cc))
+}))
+
+surv_results <- surv_all %>% filter(!is.na(FDR), FDR < fdr_thresh)   # significant dimensions
+
+# Site signal of each raw dimension, and how its survival association changed
+site_r2_df <- bind_rows(lapply(main_cancers, function(cc) {
+  m   <- meta[[cc]]
+  pts <- intersect(rownames(embed_corrected[[cc]]), rownames(m))
+  pts <- pts[!is.na(m[pts, "TSS.Grouped"])]
+  E   <- as.matrix(embed_raw[[cc]][pts, , drop = FALSE])
+  data.frame(Cancer = cc, Feature = colnames(E),
+             Site_R2 = site_adj_r2(E, m[pts, "TSS.Grouped"]))    # how much each dimension tracks site
+}))
+
+dim_df <- surv_all %>%
+  select(Cancer, Feature, Correction, LogHR, FDR) %>%
+  pivot_wider(names_from = Correction, values_from = c(LogHR, FDR)) %>%
+  left_join(site_r2_df, by = c("Cancer", "Feature")) %>%
+  mutate(Status = case_when(
+           FDR_Raw < fdr_thresh & FDR_ComBat < fdr_thresh ~ "Significant in both",
+           FDR_Raw < fdr_thresh                           ~ "Lost after correction",
+           FDR_ComBat < fdr_thresh                        ~ "Gained after correction",
+           TRUE                                           ~ "Neither"),
+         Cancer = factor(Cancer, levels = main_cancers))
+```
+
+### Figure S3.2 Effect of correction on per-dimension survival associations
+
+**How to read:** each point is one dimension. r close to 1 means correction kept
+the direction and size of most survival effects. "Lost after correction"
+dimensions should have high site R² (yellow): their association was partly site.
+
+```{r figS3_2, fig.width=13, fig.height=4.5}
+r_lab <- dim_df %>%
+  group_by(Cancer) %>%
+  summarise(r = cor(LogHR_Raw, LogHR_ComBat, use = "complete.obs"), .groups = "drop") %>%
+  mutate(label = sprintf("r = %.2f", r))
+
+figS3_2 <- ggplot(dim_df, aes(LogHR_Raw, LogHR_ComBat)) +
+  geom_hline(yintercept = 0, colour = "grey85") +
+  geom_vline(xintercept = 0, colour = "grey85") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", colour = "grey50") +
+  geom_point(data = filter(dim_df, Status == "Neither"),
+             aes(colour = Site_R2), size = 0.8, alpha = 0.5) +
+  geom_point(data = filter(dim_df, Status != "Neither"),
+             aes(colour = Site_R2, shape = Status), size = 2) +
+  geom_text(data = r_lab, aes(x = -Inf, y = Inf, label = label),
+            hjust = -0.15, vjust = 1.4, size = 3.2, inherit.aes = FALSE) +
+  facet_wrap(~ Cancer, nrow = 1) +
+  scale_colour_viridis_c(name = "Site adj. R²\n(raw)", limits = c(0, NA), oob = scales::squish) +
+  scale_shape_manual(values = c("Significant in both" = 16,
+                                "Lost after correction" = 4,
+                                "Gained after correction" = 17)) +
+  labs(x = "log HR per SD, raw embedding", y = "log HR per SD, corrected embedding",
+       shape = paste0("FDR < ", fdr_thresh)) +
+  theme_minimal(base_size = 11) +
+  theme(legend.position = "bottom", panel.grid.minor = element_blank())
+figS3_2
+ggsave(file.path(fig_dir, "FigS3_2_dimension_correction.pdf"), figS3_2, width = 13, height = 4.5)
+```
+
+### Table S3.4 Survival-associated dimension counts
+
+**How to read:** compare "Nominal P < 0.05" with "Expected by chance" (5% of
+768). FDR counts mostly follow the number of deaths, so they should not be
+compared between cancers.
+
+```{r tableS3_4}
 deaths <- bind_rows(lapply(main_cancers, function(cc) {
   m  <- meta[[cc]][rownames(embed_corrected[[cc]]), , drop = FALSE]
   t  <- suppressWarnings(as.numeric(m$time))
@@ -837,19 +1051,17 @@ surv_results %>%
   cols_label(Raw = "Raw", ComBat = "Corrected", Nominal_Raw = "Raw",
              Nominal_ComBat = "Corrected", Expected = "Expected by chance") %>%
   sub_missing(missing_text = "-") %>%
-  tab_header(title = "Table S3.1 Survival-associated embedding dimensions (of 768)",
+  tab_header(title = "Table S3.4 Survival-associated embedding dimensions (of 768)",
              subtitle = "Univariable Cox per dimension; counts depend strongly on the number of deaths") %>%
-  tab_options(table.font.size = 12, heading.align = "center")
+  tab_options(table.font.size = 11, heading.align = "center")
 ```
 
-## Table S3.2 Site signal by change in survival association
+### Table S3.5 Site signal by change in survival association
 
-**Purpose:** quantifies what Figure 3.1 shows.
-**How to read:** if "Lost after correction" dimensions have a higher median
-site R2 than "Significant in both", correction specifically removed
-associations that were partly driven by site.
+**How to read:** if "Lost after correction" dimensions have a higher median site
+R² than "Significant in both", correction removed associations partly driven by site.
 
-```{r tableS3_2}
+```{r tableS3_5}
 dim_df %>%
   group_by(Cancer, Status) %>%
   summarise(Dimensions = n(), Median_site_R2 = median(Site_R2, na.rm = TRUE), .groups = "drop") %>%
@@ -857,20 +1069,17 @@ dim_df %>%
   gt(groupname_col = "Cancer") %>%
   fmt_number(columns = Median_site_R2, decimals = 3) %>%
   cols_label(Status = "", Median_site_R2 = "Median site adj. R² (raw)") %>%
-  tab_header(title = "Table S3.2 Site signal by change in survival association") %>%
-  tab_options(table.font.size = 12, heading.align = "center")
+  tab_header(title = "Table S3.5 Site signal by change in survival association") %>%
+  tab_options(table.font.size = 11, heading.align = "center")
 ```
 
+### Figure S3.3 Cross-cancer consistency of per-dimension effects
 
-## Figure S3.1 Cross-cancer consistency of per-dimension effects
-
-**Purpose:** a softer test of replication that uses all 768 dimensions, not
-only significant ones.
-**How to read:** positive off-diagonal r means dimensions tend to carry the
-same prognostic direction in both cancers. r near 0 means each cancer uses the
+**How to read:** positive off-diagonal r means dimensions carry the same
+prognostic direction in both cancers; r near 0 means each cancer uses the
 embedding differently.
 
-```{r figS3_1, fig.width=9, fig.height=4.5}
+```{r figS3_3, fig.width=9, fig.height=4.5}
 xc <- surv_all %>%
   select(Cancer, Correction, Feature, LogHR) %>%
   group_by(Correction) %>%
@@ -884,42 +1093,62 @@ xc <- surv_all %>%
          Cancer1 = factor(Cancer1, levels = main_cancers),
          Cancer2 = factor(Cancer2, levels = main_cancers))
 
-ggplot(xc, aes(Cancer1, Cancer2, fill = r)) +
+figS3_3 <- ggplot(xc, aes(Cancer1, Cancer2, fill = r)) +
   geom_tile(colour = "white") +
   geom_text(aes(label = sprintf("%.2f", r)), size = 3) +
   facet_wrap(~ Correction) +
   scale_fill_gradient2(low = "#2166AC", mid = "white", high = "#B2182B", limits = c(-1, 1), name = "r") +
   coord_equal() +
-  labs(title = "Figure S3.1 Correlation of per-dimension log HR between cancer types",
-       subtitle = "Across all 768 dimensions", x = NULL, y = NULL) +
+  labs(x = NULL, y = NULL) +
   theme_minimal(base_size = 11) +
   theme(panel.grid = element_blank())
+figS3_3
+ggsave(file.path(fig_dir, "FigS3_3_cross_cancer.pdf"), figS3_3, width = 9, height = 4.5)
 ```
 
-## Table S3.3 Random versus site-held-out cross-validation
+### Table S3.6 Survival-associated dimensions and correlated pathways
 
-**Purpose:** shows how much naive (random-fold) performance depends on site.
-**How to read:** a model whose C drops from random to site-held-out folds was
-partly relying on site. A larger drop for the raw than the corrected
-embedding shows that site leakage inflates naive performance estimates.
+**How to read:** each row is a dimension associated with survival after
+correction, with the two Hallmark pathways it correlates with most strongly
+(FDR < 0.05). The full list is in `TableS3_6_full.xlsx`.
 
-```{r tableS3_4}
-cidx_sum %>%
-  select(Cancer, CV, matches("^(Clinical|Raw|Corrected)_(C|lo|hi)$")) %>%
-  pivot_longer(-c(Cancer, CV), names_to = c("Model", ".value"), names_sep = "_") %>%
-  filter(!is.na(C)) %>%
-  mutate(txt   = fmt_ci(C, lo, hi),
-         Model = factor(Model, levels = c("Clinical", "Raw", "Corrected"),
-                        labels = c("Clinical", "Embedding (raw)", "Embedding (corrected)"))) %>%
-  select(Cancer, Model, CV, txt) %>%
-  pivot_wider(names_from = CV, values_from = txt) %>%
-  arrange(factor(Cancer, levels = main_cancers), Model) %>%
-  mutate(Model = as.character(Model)) %>%
+```{r tableS3_6}
+sig_paths <- pathway_results %>%
+  filter(FDR_cor < 0.05) %>%
+  select(Cancer, Feature = Embedding_Feature, Pathway, Correlation, FDR_cor)
+
+dim_pathways <- surv_results %>%
+  filter(Correction == "ComBat") %>% select(-Correction) %>%      # corrected embeddings only
+  left_join(sig_paths, by = c("Cancer", "Feature")) %>%
+  group_by(Cancer, Feature) %>%
+  arrange(desc(abs(Correlation)), .by_group = TRUE) %>%
+  mutate(Rank = row_number()) %>%                                 # 1 = strongest pathway
+  ungroup()
+
+write_xlsx(dim_pathways, file.path(data_dir, "TableS3_6_full.xlsx"))
+
+tab_s3_6 <- dim_pathways %>%
+  filter(Rank <= 2) %>%                                           # two strongest pathways per dimension
+  mutate(Path_txt = ifelse(is.na(Pathway), NA_character_,
+                           sprintf("%s (%.2f)", clean_pw(Pathway), Correlation))) %>%
+  select(Cancer, Feature, HR, CI_low, CI_high, P_value, FDR, Rank, Path_txt) %>%
+  pivot_wider(names_from = Rank, values_from = Path_txt, names_prefix = "Pathway_")
+for (nm in c("Pathway_1", "Pathway_2"))
+  if (!nm %in% names(tab_s3_6)) tab_s3_6[[nm]] <- NA_character_
+
+tab_s3_6 %>%
+  group_by(Cancer) %>%
+  slice_min(FDR, n = 15, with_ties = FALSE) %>%                   # 15 strongest per cancer
+  ungroup() %>%
+  transmute(Cancer, Dimension = sub("slide_feat_", "", Feature),
+            `HR per SD (95% CI)` = sprintf("%.2f (%.2f–%.2f)", HR, CI_low, CI_high),
+            P = fmt_p(P_value), FDR = fmt_p(FDR),
+            `Pathway 1 (ρ)` = Pathway_1, `Pathway 2 (ρ)` = Pathway_2) %>%
   gt(groupname_col = "Cancer") %>%
-  cols_label(Model = "") %>%
-  tab_spanner(label = "C-index (95% CI)", columns = c(Random, `Site-held-out`)) %>%
-  tab_header(title = "Table S3.4 Random versus site-held-out cross-validation") %>%
-  tab_options(table.font.size = 12, heading.align = "center")
+  sub_missing(missing_text = "-") %>%
+  tab_header(title = "Table S3.6 Survival-associated embedding dimensions and correlated Hallmark pathways",
+             subtitle = "Corrected embeddings; 15 lowest-FDR dimensions per cancer") %>%
+  tab_options(table.font.size = 11, heading.align = "center")
 ```
 
 ## Save results
