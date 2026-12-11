@@ -28,25 +28,10 @@ library(curatedTCGAData)       # TCGA molecular data as MultiAssayExperiment obj
 library(MultiAssayExperiment)  # sampleMap(), experiments(), colData()
 library(SummarizedExperiment)  # assay(), rowData()
 library(TCGAutils)             # TCGAbarcode()
-library(survival)              # Surv(), survfit() for median follow-up in Table 1.1
+library(survival)              # Surv(), survfit() for median follow-up
 library(dplyr)                 # data wrangling
 library(gt)                    # publication tables
-```
-
-## Load catalog and identify all cancers
-
-```{r load_catalog}
-catalog <- getCatalog("provgigapath")                      # one row per embedding file (slide, tile, ...)
-
-all_cancers <- sort(sub("TCGA-", "", unique(catalog$Project.ID)))  # "TCGA-KIRC" -> "KIRC"
-cat("Found", length(all_cancers), "cancer types\n")
-
-# Slide-level rows only, split by cancer type
-slide_catalogs <- lapply(all_cancers, function(cc)
-  dplyr::filter(catalog, level == "slide_level", Project.ID == paste0("TCGA-", cc)))
-names(slide_catalogs) <- all_cancers
-
-print(sapply(slide_catalogs, nrow))                        # slides available per cancer
+library(gtsummary)             # tbl_summary() for Table 1.1
 ```
 
 ## Config
@@ -58,10 +43,29 @@ assays_wanted <- c("RNASeq2GeneNorm",   # RNA-seq: GSVA scores (03) and MOFA RNA
                    "GISTIC_AllByGene",  # gene-level copy number: MOFA CNV view (04)
                    "miRNASeqGene")      # miRNA-seq: MOFA miRNA view (04)
 
-main_cancers <- c("KIRC", "COAD", "LUAD", "OV", "READ")   # primary manuscript cohort
+main_cancers  <- c("KIRC", "COAD", "LUAD", "OV", "READ")  # primary manuscript cohort
+primary_codes <- c("01", "03")    # barcode chars 14-15 kept for slides AND assays: primary tumour only
 
 out_dir <- "data"                                         # all .rds outputs go here
-dir.create(out_dir, showWarnings = FALSE)                 # create the folder if missing
+dir.create(out_dir, showWarnings = FALSE)                 # create the folders if missing
+dir.create("tables", showWarnings = FALSE)                # exported Word tables
+```
+
+## Load catalog and identify all cancers
+
+```{r load_catalog}
+catalog <- getCatalog("provgigapath")                      # one row per embedding file (slide, tile, ...)
+
+all_cancers <- sort(sub("TCGA-", "", unique(catalog$Project.ID)))  # "TCGA-KIRC" -> "KIRC"
+cat("Found", length(all_cancers), "cancer types\n")
+
+# Slide-level rows only, split by cancer type. The catalog is passed to linkTCGA
+# unchanged; non-primary slides are removed later, in align_fn.
+slide_catalogs <- lapply(all_cancers, function(cc)
+  dplyr::filter(catalog, level == "slide_level", Project.ID == paste0("TCGA-", cc)))
+names(slide_catalogs) <- all_cancers
+
+print(sapply(slide_catalogs, nrow))                        # slides available per cancer
 ```
 
 ## Check assay availability
@@ -120,7 +124,7 @@ for (cc in names(mae_list)) {
 
 Every assay is collapsed to one column per patient (multiple slides or tumour
 aliquots are averaged). Only patients with a slide embedding are kept.
-Molecular assays keep primary tumour samples only, and copy-number genes get
+All assays, slides included, keep primary tumour samples only, and copy-number genes get
 their symbols from `rowData`, because GISTIC stores them there rather than as
 row names.
 
@@ -136,30 +140,30 @@ get_aligned_embedding_metadata <- function(mae_emb) {
 
   aligned <- list()
   for (nm in names(experiments(mae_emb))) {
-    se  <- experiments(mae_emb)[[nm]]                             # NEW: keep the object for rowData
+    se  <- experiments(mae_emb)[[nm]]                             # keep the object for rowData
     mat <- assay(se)                                              # features x samples
 
-    # NEW: GISTIC keeps gene symbols in rowData, not rownames; recover them
+    # GISTIC keeps gene symbols in rowData, not rownames; recover them
     if (is.null(rownames(mat)) && "Gene.Symbol" %in% names(rowData(se)))
       rownames(mat) <- make.unique(as.character(rowData(se)$Gene.Symbol))
-    if (is.null(rownames(mat)))                                   # NEW: report any assay still unnamed
+    if (is.null(rownames(mat)))                                   # report any assay still unnamed
       warning(nm, " has no feature names; rowData columns: ",
               paste(names(rowData(se)), collapse = ", "))
 
-    # Molecular assays: keep primary tumour samples only, so adjacent-normal
-    # profiles are never averaged with the tumour. Sample type is characters
-    # 14-15 of the barcode: "01" primary solid tumour, "03" primary blood
-    # tumour, "11" normal tissue. Columns that are not full barcodes are kept.
-    if (nm != "slide_assay") {
-      full_bc <- nchar(colnames(mat)) >= 15                       # sample-level barcode?
-      st      <- substr(colnames(mat), 14, 15)                    # sample type code
-      keep    <- !full_bc | st %in% c("01", "03")
-      if (any(!keep)) cat("  ", nm, ": dropped", sum(!keep), "non-primary samples\n")
-      mat <- mat[, keep, drop = FALSE]
-    }
+    # Every assay, slides included: keep primary tumour samples only, so normal
+    # or metastatic profiles are never averaged in. Columns that are not full
+    # barcodes are kept.
+    full_bc <- grepl("^TCGA-\\w{2}-\\w{4}-\\d{2}", colnames(mat))     # sample-level barcode?
+    if (nm == "slide_assay" && !all(full_bc))                     # slide filter needs barcodes
+      warning("slide_assay: ", sum(!full_bc), " columns are not barcodes and were not filtered")
+    st      <- substr(colnames(mat), 14, 15)                      # sample type code
+    keep    <- !full_bc | st %in% primary_codes
+    if (any(!keep)) cat("  ", nm, ": dropped", sum(!keep), "non-primary samples\n")
+    mat <- mat[, keep, drop = FALSE]
 
     sm_nm   <- sm[sm$assay == nm, ]                               # sample map for this assay
     col_pat <- sm_nm$primary[match(colnames(mat), sm_nm$colname)] # patient of each column
+    if (nm == "slide_assay") slide_pat <- col_pat                 # one entry per kept slide
 
     # Empty features x patients matrix, filled patient by patient
     pmat <- matrix(NA_real_, nrow = nrow(mat), ncol = length(patients),
@@ -185,6 +189,8 @@ get_aligned_embedding_metadata <- function(mae_emb) {
 
   # Patients with both an embedding and metadata
   common <- intersect(rownames(embed_mat), rownames(meta))
+
+  meta$n_slides <- as.integer(table(factor(slide_pat, levels = rownames(meta))))  # slides averaged per patient
 
   # Molecular assays stay features x patients, restricted to the same patients
   omics <- lapply(aligned[setdiff(names(aligned), "slide_assay")],
@@ -229,8 +235,9 @@ for (cc in names(aligned_list)) {
 ## Survival variables
 
 Column names for vital status and follow-up differ between cancers, so they
-are found by pattern. Overall survival time is days to death for patients who
-died and days to last follow-up otherwise.
+are found by pattern (exact names first) and printed for checking. Overall
+survival time is days to death for patients who died and days to last
+follow-up otherwise.
 
 ```{r prep_survival}
 prep_survival <- function(meta) {
@@ -240,11 +247,10 @@ prep_survival <- function(meta) {
     hits <- unlist(lapply(patterns, function(p) grep(p, colnames(meta), value = TRUE, ignore.case = TRUE)))
     if (length(hits) == 0) NA_character_ else hits[1]
   }
-  col_vital  <- pick("^vital_status")
-  col_death  <- pick("days_to_death")
-  col_follow <- pick(c("days_to_last_followup", "days_to_last_follow_up"))
-  if (anyNA(c(col_vital, col_death, col_follow)))
-    warning("Missing survival columns: ", paste(c(col_vital, col_death, col_follow), collapse = ", "))
+  col_vital  <- pick(c("^vital_status$", "^vital_status"))   # exact name first; COAD has vital_status.x
+  col_death  <- pick(c("^days_to_death$", "days_to_death"))
+  col_follow <- pick(c("^days_to_last_followup$", "days_to_last_follow_?up"))
+  cat("  columns:", col_vital, "|", col_death, "|", col_follow, "\n")   # check these are the intended ones
 
   vital  <- meta[[col_vital]]
   death  <- suppressWarnings(as.numeric(meta[[col_death]]))
@@ -260,10 +266,11 @@ prep_survival <- function(meta) {
 }
 
 for (cc in names(aligned_list)) {
+  cat(cc, "\n")
   aligned_list[[cc]]$meta <- prep_survival(aligned_list[[cc]]$meta)
   m  <- aligned_list[[cc]]$meta
   ok <- complete.cases(m$time, m$event) & m$time > 0       # same definition used in 03 and 05
-  cat(cc, "- usable survival:", sum(ok), "| deaths:", sum(m$event[ok] == 1), "\n")
+  cat("  usable survival:", sum(ok), "| deaths:", sum(m$event[ok] == 1), "\n")
 }
 ```
 
@@ -279,14 +286,15 @@ saveRDS(meta_by_cancer,      file.path(out_dir, "meta_by_cancer.rds"))
 saveRDS(omics_by_cancer,     file.path(out_dir, "omics_by_cancer.rds"))
 saveRDS(slide_catalogs,      file.path(out_dir, "slide_catalogs.rds"))
 
-cat("Saved", length(embed_raw_by_cancer), "cancers to", out_dir, "\n")
+dropped <- setdiff(all_cancers, names(meta_by_cancer))   # cancers with slides but not analysed
+cat("Saved", length(embed_raw_by_cancer), "cancers | not analysed:", dropped, "\n")
 ```
 
 ## Check molecular views
 
 Every view used by MOFA in 04 needs feature names. Each row below should show
 features, patients and a few example names such as gene symbols; a row with
-`names = NONE` must be fixed before running 04.
+`NONE` must be fixed before running 04.
 
 ```{r check_views}
 view_check <- bind_rows(lapply(main_cancers, function(cc) {
@@ -305,50 +313,63 @@ view_check
 
 ## Cohort tables
 
-One summary row per cancer, built once and used for both tables. Site
-sparsity (patients per site) is reported in 02, where it motivates the
-choice of batch-correction method.
-
 ```{r cohort_summary}
 cohort_summary <- bind_rows(lapply(names(meta_by_cancer), function(cc) {
   m  <- meta_by_cancer[[cc]]
   ok <- complete.cases(m$time, m$event) & m$time > 0       # usable survival
   # Reverse Kaplan-Meier (censoring treated as the event) gives median follow-up
   fu <- if (sum(ok) > 1)
-          summary(survfit(Surv(m$time[ok], 1 - m$event[ok]) ~ 1))$table[["median"]] else NA
+          summary(survfit(Surv(m$time[ok], 1 - m$event[ok]) ~ 1))$table[["median"]] / 30.44 else NA
   data.frame(Cancer     = cc,
-             Slides     = nrow(slide_catalogs[[cc]]),       # slides with an embedding
+             Slides     = sum(m$n_slides),                  # primary-tumour slides of analysed patients
              Patients   = nrow(m),                          # patients analysed
              Sites      = n_distinct(m$TSS.Code),           # tissue source sites
              Survival_n = sum(ok),                          # usable for Cox models
              Deaths     = sum(m$event[ok] == 1),            # events: these set Cox power
-             Median_fu  = fu)                               # days
+             Median_fu  = fu)                               # months
 })) %>% arrange(desc(Patients))
-
-# Shared formatting for the main and supplementary tables
-cohort_gt <- function(df, title, subtitle) {
-  df %>% gt() %>%
-    tab_header(title = title, subtitle = subtitle) %>%
-    cols_label(Survival_n = "With survival data", Median_fu = "Median follow-up (days)") %>%
-    fmt_number(columns = Median_fu, decimals = 0) %>%
-    sub_missing(missing_text = "-") %>%
-    tab_options(table.font.size = 11, heading.align = "center")
-}
 ```
 
 ### Table 1.1 Main cohort
 
-**Purpose:** describes the five cancers analysed throughout the paper.
+**Purpose:** describes the patients in the five cancers analysed throughout the paper.
 **How to read:** the number of deaths sets the statistical power of every
 survival result in 03 and 05. A cancer with few deaths should be described
-as underpowered, not as showing no association. The number of sites
-foreshadows the batch problem addressed in 02.
+as underpowered, not as showing no association. Slides, sites and follow-up
+per cancer are in Table S1.1.
 
 ```{r table1_1}
-cohort_summary %>%
-  filter(Cancer %in% main_cancers) %>%
-  cohort_gt("Table 1.1 Main cohort",
-            "Patients with Prov-GigaPath slide embeddings and matched clinical data")
+# One row per patient: the variables shown in the table
+pt <- bind_rows(lapply(main_cancers, function(cc) {
+  m  <- meta_by_cancer[[cc]]
+  ok <- complete.cases(m$time, m$event) & m$time > 0                         # usable survival
+  # First column matching a pattern (patterns in order) that has data; NAs if none.
+  # Handles the ".x" suffix some cancers have (e.g. COAD: gender.x)
+  col_of <- function(p) {
+    k <- unlist(lapply(p, grep, names(m), value = TRUE))
+    k <- k[colSums(!is.na(m[k])) > 0]
+    if (length(k)) m[[k[1]]] else rep(NA, nrow(m))
+  }
+  st <- toupper(col_of(c("^pathologic_stage", "clinical_stage")))               # OV has clinical stage only
+  data.frame(Cancer = factor(cc, levels = main_cancers),
+             Age    = as.numeric(col_of("^years_to_birth")),                    # age at diagnosis
+             Sex    = factor(tolower(col_of("^gender")), c("female", "male"), c("Female", "Male")),
+             Stage  = ifelse(grepl("^STAGE (IV|III|II|I)", st), sub("^STAGE (IV|III|II|I).*", "\\1", st), NA),
+             Status = ifelse(ok, ifelse(m$event == 1, "Deceased", "Alive"), NA))  # NA = no usable survival
+}))
+
+tbl1 <- pt %>%
+  tbl_summary(by = Cancer, missing_text = "Unknown",
+              label = list(Age ~ "Age at diagnosis, years", Status ~ "Survival status")) %>%
+  add_overall(last = TRUE) %>%
+  bold_labels() %>%
+  as_gt() %>%
+  tab_header(title = "Table 1.1 Main cohort",
+             subtitle = "Patients with primary-tumour Prov-GigaPath slide embeddings and matched clinical data") %>%
+  tab_source_note("Stage: pathologic (clinical for OV). Survival status among patients with usable follow-up; Unknown = none.")
+
+gtsave(tbl1, "tables/Table1_1.docx")                                         # editable Word table
+tbl1
 ```
 
 ### Table S1.1 All cancer types
@@ -359,19 +380,30 @@ within-cancer batch analyses in 02 (Table 2.1 and Table S2.2).
 effects have to be assessed separately within each cancer.
 
 ```{r tableS1_1}
-cohort_summary %>%
-  cohort_gt("Table S1.1 All TCGA cancer types",
-            "Patients with Prov-GigaPath slide embeddings")
+tblS1 <- cohort_summary %>%
+  gt() %>%
+  tab_header(title = "Table S1.1 All analysed TCGA cancer types",
+             subtitle = "Patients with primary-tumour Prov-GigaPath slide embeddings") %>%
+  cols_label(Survival_n = "With survival data", Median_fu = "Median follow-up (months)") %>%
+  fmt_number(columns = Median_fu, decimals = 1) %>%
+  sub_missing(missing_text = "-") %>%
+  tab_source_note(paste("Not analysed (no molecular data or processing failure):",
+                        if (length(dropped)) paste(dropped, collapse = ", ") else "none")) %>%
+  tab_options(table.font.size = 11, heading.align = "center")
+
+gtsave(tblS1, "tables/TableS1_1.docx")
+tblS1
 ```
 
 ## Numbers for the text
 
 ```{r numbers}
-main_rows <- filter(cohort_summary, Cancer %in% main_cancers)
+main_rows  <- filter(cohort_summary, Cancer %in% main_cancers)
+main_sites <- n_distinct(unlist(lapply(meta_by_cancer[main_cancers], `[[`, "TSS.Code")))  # distinct, not summed
 cat("All cancers:", nrow(cohort_summary), "types,", sum(cohort_summary$Patients), "patients,",
     sum(cohort_summary$Slides), "slides\n")
 cat("Main cohort:", sum(main_rows$Patients), "patients,", sum(main_rows$Slides), "slides,",
-    sum(main_rows$Sites), "sites,", sum(main_rows$Deaths), "deaths\n")
+    main_sites, "sites,", sum(main_rows$Deaths), "deaths\n")
 ```
 
 ```{r session}
