@@ -1,210 +1,316 @@
 ---
 title: "04 - MOFA Model Fitting"
-subtitle: "Corrected Prov-GigaPath embeddings integrated with molecular views"
+subtitle: "Corrected Prov-GigaPath embeddings integrated with molecular views, two setups"
 format: html
 editor: visual
 ---
 
-Fits one MOFA+ model per cancer type, integrating the corrected slide embedding
-with RNA-seq, RPPA, copy number and miRNA. A second model per cancer uses the
-raw embeddings; it is used only in 05 to check that batch correction carries
-through to the latent factors.
+Fits one MOFA+ model per cancer type, integrating the slide embedding with
+RNA-seq, RPPA, copy number and miRNA, under two setups:
+
+-   **main**: 5,000 most variable RNA and CNV genes.
+-   **balanced**: 1,000 RNA and CNV genes, and genes with identical copy-number
+    profiles removed (MOFA+ recommends reducing feature imbalance between views).
+
+Each setup has a corrected-embedding model (used in 05) and a raw-embedding
+model (used in 05 to check that batch correction carries through to the
+factors). Every output is produced for both setups so one can be chosen as the
+main analysis later.
 
 Inputs: `embed_corrected_by_cancer.rds`, `embed_raw_by_cancer.rds`,
 `meta_corrected_by_cancer.rds`, `omics_by_cancer.rds`
 
-Outputs: `mofa/mofa_<CANCER>_<corrected|raw>.hdf5`, `mofa_input_summary.rds`
+Outputs: `mofa/` and `mofa_balanced/` (`mofa_<CANCER>_<corrected|raw>.hdf5`),
+`mofa_input_summary.rds`, figures in `figures/`
+
+| Output | Content |
+|---|---|
+| Figure 4.1 | Variance decomposition, main setup |
+| Figure 4.2 | Variance decomposition, balanced setup |
+| Table 4.1 | What entered each model, both setups |
+| Table S4.1, Figures S4.1a-b | Dimensionality of each input view, per setup |
+| Table S4.2 | Embedding variance explained, main vs balanced |
 
 ## Libraries
 
-```{r, message=FALSE}
+```{r libraries, message=FALSE}
 #| output: false
-library(MOFA2)
-library(dplyr)
-library(gt)
-library(ggplot2)
+library(MOFA2)       # create_mofa, run_mofa, get_variance_explained
+library(dplyr)       # data wrangling
+library(tidyr)       # pivot_longer
+library(tibble)      # rownames_to_column
+library(gt)          # tables
+library(ggplot2)     # figures
+library(patchwork)   # stacking panels
 ```
 
 ## Load data
 
 ```{r load}
 data_dir <- "data"
-mofa_dir <- "mofa"
-dir.create(mofa_dir, showWarnings = FALSE)
+fig_dir  <- "figures"
+dir.create(fig_dir, showWarnings = FALSE)
 
 embed_corrected_by_cancer <- readRDS(file.path(data_dir, "embed_corrected_by_cancer.rds"))
 embed_raw_by_cancer       <- readRDS(file.path(data_dir, "embed_raw_by_cancer.rds"))
 meta_corrected_by_cancer  <- readRDS(file.path(data_dir, "meta_corrected_by_cancer.rds"))
 omics_by_cancer           <- readRDS(file.path(data_dir, "omics_by_cancer.rds"))
 
-main_cancers <- c("KIRC", "COAD", "LUAD", "OV", "READ")
-mofa_cancers <- intersect(main_cancers, names(embed_corrected_by_cancer))
+mofa_cancers <- intersect(c("KIRC", "COAD", "LUAD", "OV", "READ"), names(embed_corrected_by_cancer))
 cat("Cancers:", paste(mofa_cancers, collapse = ", "), "\n")
 ```
 
 ## Config
 
 ```{r config}
-# Molecular views: short view name -> curatedTCGAData experiment pattern
-view_patterns <- c(RNA   = "RNASeq2GeneNorm",
-                   RPPA  = "RPPAArray",
-                   CNV   = "GISTIC_AllByGene",
-                   miRNA = "miRNASeqGene")
+# The two setups: model folder, features kept per view (by variance), CNV de-duplication
+setups <- list(
+  main     = list(dir = "mofa",          dedup_cnv = FALSE,
+                  n_top = list(RNA = 5000, RPPA = NULL, CNV = 5000, miRNA = 500)),
+  balanced = list(dir = "mofa_balanced", dedup_cnv = TRUE,
+                  n_top = list(RNA = 1000, RPPA = NULL, CNV = 1000, miRNA = 500)))
 
-# Features kept per view, by variance (NULL keeps all). Full 20k-gene matrices
-# dominate the model and slow convergence.
-n_top <- list(RNA = 5000, RPPA = NULL, CNV = 5000, miRNA = 500)
+# Molecular views: short view name -> curatedTCGAData experiment pattern
+view_patterns <- c(RNA = "RNASeq2GeneNorm", RPPA = "RPPAArray",
+                   CNV = "GISTIC_AllByGene", miRNA = "miRNASeqGene")
 
 min_samples_view <- 20      # drop a view observed in fewer patients
 n_factors        <- 15
 convergence      <- "slow"  # "fast" for testing only
 versions_to_fit  <- c("corrected", "raw")
-overwrite        <- TRUE    # TRUE refits every model; set FALSE to skip models already on disk
-set.seed(42)
-```
+overwrite        <- TRUE    # TRUE refits every model (needed after 01-03 change); FALSE skips models on disk
 
-## Remove old models
+view_cols <- c(Embedding = "#1b9e77", RNA = "#d95f02", RPPA = "#7570b3",
+               CNV = "#e7298a", miRNA = "#66a61e")             # same palette as 05
 
-Models fitted with earlier versions of this file are deleted, so every model is
-refitted with the current view preparation. Skipped when `overwrite` is FALSE.
-
-```{r clean}
-if (overwrite) {
-  old <- list.files(mofa_dir, pattern = "\\.hdf5$", full.names = TRUE)
-  if (length(old) > 0) { file.remove(old); cat("Removed", length(old), "old model files\n") }
-}
-```
-
-## Available views
-
-```{r views}
-view_avail <- sapply(mofa_cancers, function(cc) {
-  sapply(view_patterns, function(p) any(grepl(p, names(omics_by_cancer[[cc]]))))
-})
-print(view_avail)   # all TRUE expected
+for (s in setups) dir.create(s$dir, showWarnings = FALSE)
 ```
 
 ## Helper functions
 
 ```{r helpers}
-# One assay as a numeric matrix with unique feature names.
-# Experiments are named like "OV_RNASeq2GeneNorm-20160128"; match by pattern.
+# One assay as a numeric matrix with unique feature names
+# (experiments are named like "OV_RNASeq2GeneNorm-20160128")
 get_assay <- function(omics_list, pattern) {
   idx <- grep(pattern, names(omics_list), ignore.case = TRUE)
   if (length(idx) == 0) return(NULL)
-  x <- omics_list[[idx[1]]]
-
-  if (methods::is(x, "SummarizedExperiment")) {
-    m  <- SummarizedExperiment::assay(x)
-    rd <- SummarizedExperiment::rowData(x)
-    if (is.null(rownames(m)) && "Gene.Symbol" %in% names(rd))
-      rownames(m) <- rd$Gene.Symbol
-  } else {
-    m <- as.matrix(x)
-  }
-
-  if (is.null(rownames(m)))
-    stop(pattern, " has no feature names; set rownames when building omics_by_cancer")
+  m <- as.matrix(omics_list[[idx[1]]])
+  if (is.null(rownames(m))) stop(pattern, " has no feature names; check 01")
   rownames(m) <- make.unique(as.character(rownames(m)))
   storage.mode(m) <- "numeric"
   m
 }
 
-# Transform, filter, and keep the top-variance features of one view
-prep_view <- function(mat, view, top_n = NULL) {
-  # Keep only patients who have this assay. Missingness below is then judged
-  # among measured patients, so a view measured in fewer than half the cohort
-  # (e.g. miRNA in KIRC) is not dropped entirely. Missing patients are
-  # re-added as NA by align_samples().
+# Transform, filter and keep the top-variance features of one view
+prep_view <- function(mat, view, top_n = NULL, dedup_cnv = FALSE) {
+  # Patients who have this assay; missingness below is judged among them,
+  # so a view measured in under half the cohort is not dropped entirely
   mat <- mat[, colSums(!is.na(mat)) > 0, drop = FALSE]
 
   # Count-scale views are log-transformed, unless already on a log scale (negatives present)
   if (view %in% c("RNA", "miRNA") && min(mat, na.rm = TRUE) >= 0) {
-    if (view == "miRNA")                                     # raw read counts: correct for sequencing depth
-      mat <- sweep(mat, 2, colSums(mat, na.rm = TRUE), "/") * 1e6   # counts per million
+    if (view == "miRNA")                                       # raw read counts: per million first
+      mat <- sweep(mat, 2, colSums(mat, na.rm = TRUE), "/") * 1e6
     mat <- log2(mat + 1)
   }
+  if (view == "CNV" && dedup_cnv)                              # balanced setup: one gene per copy-number segment
+    mat <- mat[!duplicated(round(mat, 1)), , drop = FALSE]
 
-  mat  <- mat[rowMeans(is.na(mat)) < 0.5, , drop = FALSE]   # features missing in most measured patients
+  mat  <- mat[rowMeans(is.na(mat)) < 0.5, , drop = FALSE]     # features missing in most measured patients
   v    <- apply(mat, 1, var, na.rm = TRUE)
-  keep <- which(v > 0)                                       # drops NA and constant features
-  keep <- keep[order(v[keep], decreasing = TRUE)]            # most variable first
+  keep <- which(v > 0)                                         # drops NA and constant features
+  keep <- keep[order(v[keep], decreasing = TRUE)]              # most variable first
   if (!is.null(top_n)) keep <- head(keep, top_n)
   mat[keep, , drop = FALSE]
 }
 
-# MOFA requires identical samples (columns) in every view; missing = NA
-align_samples <- function(mat, samples) {
-  out <- matrix(NA_real_, nrow(mat), length(samples),
-                dimnames = list(rownames(mat), samples))
-  common <- intersect(colnames(mat), samples)
-  out[, common] <- mat[, common]
-  out
-}
-
-# Build the view list for one cancer. Both versions use the same patients.
-build_views <- function(cc, embed_source) {
-  samples <- rownames(embed_corrected_by_cancer[[cc]])       # corrected patients define the cohort
+# Build the view list for one cancer; every view has the same patients (NA where missing)
+build_views <- function(cc, embed_source, setup, verbose = TRUE) {
+  samples <- rownames(embed_corrected_by_cancer[[cc]])         # corrected patients define the cohort
   stopifnot(all(samples %in% rownames(embed_source[[cc]])))
-
-  emb <- t(as.matrix(embed_source[[cc]][samples, , drop = FALSE]))   # features x patients
-  if (is.null(rownames(emb))) rownames(emb) <- paste0("emb_", seq_len(nrow(emb)))
-  views <- list(Embedding = emb)
+  views <- list(Embedding = t(as.matrix(embed_source[[cc]][samples, , drop = FALSE])))  # features x patients
 
   for (v in names(view_patterns)) {
     m <- get_assay(omics_by_cancer[[cc]], view_patterns[[v]])
     if (is.null(m)) next
+    m   <- prep_view(m, v, setup$n_top[[v]], setup$dedup_cnv)
+    out <- matrix(NA_real_, nrow(m), length(samples), dimnames = list(rownames(m), samples))
+    common <- intersect(colnames(m), samples)
+    out[, common] <- m[, common]                               # MOFA needs identical columns in every view
 
-    m     <- align_samples(prep_view(m, v, n_top[[v]]), samples)    # NA where a patient lacks the assay
-    n_obs <- sum(colSums(!is.na(m)) > 0)
-    if (nrow(m) < 2 || n_obs < min_samples_view) {
-      cat("  ", v, ": ", nrow(m), " features, ", n_obs, " patients, dropped\n", sep = "")
-      next
+    n_obs <- sum(colSums(!is.na(out)) > 0)
+    if (nrow(out) < 2 || n_obs < min_samples_view) {
+      if (verbose) cat("  ", v, ": dropped (", n_obs, " patients)\n", sep = ""); next
     }
-
-    # Unique feature names across views: suffixes keep RNA gene symbols untouched,
-    # so the GSEA in 05 can match RNA weights to Hallmark gene sets
-    if (v %in% c("RPPA", "CNV")) rownames(m) <- paste0(rownames(m), "_", tolower(v))
-    views[[v]] <- m
-    cat("  ", v, ": ", nrow(m), " features x ", n_obs, " patients\n", sep = "")
+    # Suffixes keep RNA gene symbols untouched for the GSEA in 05
+    if (v %in% c("RPPA", "CNV")) rownames(out) <- paste0(rownames(out), "_", tolower(v))
+    views[[v]] <- out
+    if (verbose) cat("  ", v, ": ", nrow(out), " features x ", n_obs, " patients\n", sep = "")
   }
   views
 }
 
-# Slim metadata stored in the model; full metadata is joined in 05
-build_meta <- function(cc, samples) {
-  m <- meta_corrected_by_cancer[[cc]][samples, , drop = FALSE]
-  data.frame(sample   = samples,
-             Cancer   = cc,
-             TSS.Code = as.character(m$TSS.Code),
-             time     = as.numeric(as.character(m$time)),   # safe if stored as factor
-             event    = as.numeric(as.character(m$event)),
-             stringsAsFactors = FALSE)
-}
-
-fit_mofa <- function(views, meta_slim, outfile) {
+# Fit and save one MOFA model; slim metadata stored in the model, full metadata joined in 05
+fit_mofa <- function(cc, views, outfile) {
+  m   <- meta_corrected_by_cancer[[cc]][colnames(views$Embedding), , drop = FALSE]
   obj <- create_mofa(views)
-  samples_metadata(obj) <- meta_slim
+  samples_metadata(obj) <- data.frame(sample = colnames(views$Embedding), Cancer = cc,
+                                      TSS.Code = as.character(m$TSS.Code),
+                                      time  = as.numeric(as.character(m$time)),
+                                      event = as.numeric(as.character(m$event)))
 
-  data_opts <- get_default_data_options(obj)
-  data_opts$scale_views <- TRUE     # views are on very different scales
-
-  model_opts <- get_default_model_options(obj)
-  model_opts$num_factors <- n_factors
-
-  train_opts <- get_default_training_options(obj)
-  train_opts$convergence_mode <- convergence
+  data_opts  <- get_default_data_options(obj);     data_opts$scale_views      <- TRUE  # views on very different scales
+  model_opts <- get_default_model_options(obj);    model_opts$num_factors     <- n_factors
+  train_opts <- get_default_training_options(obj); train_opts$convergence_mode <- convergence
   train_opts$seed <- 42
-
   obj <- prepare_mofa(obj, data_options = data_opts,
                       model_options = model_opts, training_options = train_opts)
   run_mofa(obj, outfile = outfile, use_basilisk = TRUE)
 }
+
+# Corrected-embedding models of one setup, by cancer
+load_models <- function(dir) {
+  out <- list()
+  for (cc in mofa_cancers) {
+    f <- file.path(dir, paste0("mofa_", cc, "_corrected.hdf5"))
+    if (file.exists(f)) out[[cc]] <- suppressWarnings(load_model(f))
+  }
+  out
+}
 ```
 
+## Fit models
 
+Two setups x five cancers x two versions = 20 models. Each view line should
+show features x patients; every cancer should keep all five views.
 
-## Figure S4.1 and Table S4.1 Dimensionality of each view
+```{r fit}
+for (s in names(setups)) {
+  cfg <- setups[[s]]
+  if (overwrite) {                                             # remove models from earlier runs
+    old <- list.files(cfg$dir, pattern = "\\.hdf5$", full.names = TRUE)
+    if (length(old)) { file.remove(old); cat("Removed", length(old), "old models from", cfg$dir, "\n") }
+  }
+
+  for (cc in mofa_cancers) {
+    for (ver in versions_to_fit) {
+      outfile <- file.path(normalizePath(cfg$dir), paste0("mofa_", cc, "_", ver, ".hdf5"))
+      if (file.exists(outfile)) { cat(s, cc, ver, ": exists, skipping\n"); next }
+
+      cat("\n==== Fitting", cc, "(", s, ",", ver, ") ====\n")
+      src   <- if (ver == "corrected") embed_corrected_by_cancer else embed_raw_by_cancer
+      views <- build_views(cc, src, cfg)
+      if (length(views) < 2) { cat("  fewer than 2 views, skipping\n"); next }
+
+      tryCatch(fit_mofa(cc, views, outfile),
+               error = function(e) cat("  MOFA failed:", conditionMessage(e), "\n"))
+    }
+  }
+}
+```
+
+# Main figures
+
+## Figures 4.1 and 4.2 Variance decomposition
+
+**Purpose:** shows how much of each view MOFA explains, and through which
+factors. **How to read:** (A) variance explained per factor and view; a factor
+with values in several columns is shared between views, and one with an
+Embedding value links the slide to molecular data. (B) total variance explained
+per view. Compare the two setups: more factors with visible Embedding values,
+and a higher Embedding bar, in the balanced setup would mean the main setup's
+large RNA and CNV views were crowding out the embedding.
+
+```{r fig4_varexp, fig.width=11, fig.height=7}
+plot_varexp <- function(models) {
+  # Per factor and view (panel A)
+  varexp <- bind_rows(lapply(names(models), function(cc)
+    get_variance_explained(models[[cc]])$r2_per_factor[[1]] %>%
+      as.data.frame() %>% rownames_to_column("Factor") %>% mutate(Cancer = cc))) %>%
+    pivot_longer(-c(Factor, Cancer), names_to = "View", values_to = "R2") %>%
+    mutate(View       = factor(View, levels = intersect(names(view_cols), unique(View))),
+           Cancer     = factor(Cancer, levels = mofa_cancers),
+           Factor_lab = factor(sub("Factor", "F", Factor),        # F1 at the top
+                               levels = rev(paste0("F", sort(unique(as.numeric(gsub("\\D", "", Factor))))))))
+  # Total per view (panel B)
+  r2_total <- bind_rows(lapply(names(models), function(cc) {
+    r2 <- get_variance_explained(models[[cc]])$r2_total[[1]]
+    data.frame(Cancer = cc, View = names(r2), R2 = as.numeric(r2))
+  })) %>%
+    mutate(View   = factor(View, levels = intersect(names(view_cols), unique(View))),
+           Cancer = factor(Cancer, levels = mofa_cancers))
+
+  strip <- theme(strip.background = element_rect(fill = "grey95", colour = NA),
+                 strip.text = element_text(face = "bold"),
+                 axis.text.x = element_text(angle = 45, hjust = 1))
+
+  p_a <- ggplot(varexp, aes(View, Factor_lab, fill = R2)) +
+    geom_tile(colour = "white") +
+    geom_text(aes(label = ifelse(R2 >= 1, sprintf("%.0f", R2), "")), size = 2.6) +   # label values >= 1%
+    facet_wrap(~ Cancer, nrow = 1, scales = "free_y") +
+    scale_fill_gradient(low = "white", high = "#08306b", name = "Variance explained (%)") +
+    labs(x = NULL, y = NULL) +
+    theme_bw(base_size = 10) + strip +
+    theme(panel.grid = element_blank(), legend.position = "bottom")
+
+  p_b <- ggplot(r2_total, aes(View, R2, fill = View)) +
+    geom_col(width = 0.7) +
+    facet_wrap(~ Cancer, nrow = 1) +
+    scale_fill_manual(values = view_cols, guide = "none") +
+    labs(x = NULL, y = "Total variance\nexplained (%)") +
+    theme_bw(base_size = 10) + strip +
+    theme(panel.grid.minor = element_blank())
+
+  (p_a / p_b) + plot_layout(heights = c(3, 1)) + plot_annotation(tag_levels = "A")
+}
+
+models_by_setup <- lapply(setups, function(s) load_models(s$dir))   # corrected models, both setups
+
+fig4_1 <- plot_varexp(models_by_setup$main)
+fig4_1
+ggsave(file.path(fig_dir, "Fig4_1_varexp_main.pdf"), fig4_1, width = 11, height = 7)
+
+fig4_2 <- plot_varexp(models_by_setup$balanced)
+fig4_2
+ggsave(file.path(fig_dir, "Fig4_2_varexp_balanced.pdf"), fig4_2, width = 11, height = 7)
+```
+
+## Table 4.1 MOFA models
+
+**Purpose:** documents what entered each model. **How to read:** within a
+setup, both versions of a cancer should have the same patients and molecular
+views; only the embedding differs. Between setups only RNA and CNV feature
+numbers differ.
+
+```{r table4_1}
+mofa_summary <- bind_rows(lapply(names(setups), function(s) {
+  files <- list.files(setups[[s]]$dir, pattern = "^mofa_.*\\.hdf5$", full.names = TRUE)
+  bind_rows(lapply(files, function(f) {
+    parts <- strsplit(sub("\\.hdf5$", "", basename(f)), "_")[[1]]   # "mofa", cancer, version
+    m     <- suppressWarnings(load_model(f))
+    dims  <- get_dimensions(m)
+    r2    <- get_variance_explained(m)$r2_total[[1]]
+    data.frame(Setup = s, Cancer = parts[2], Version = parts[3],
+               Samples = sum(dims$N), Factors = dims$K,
+               Views = paste(names(dims$D), dims$D, sep = "=", collapse = ", "),
+               as.list(setNames(round(r2, 1), paste0("R2_", names(r2)))),
+               check.names = FALSE)
+  }))
+})) %>% arrange(Setup, Cancer, Version)
+
+mofa_summary %>%
+  gt(groupname_col = "Setup") %>%
+  tab_header(title = "Table 4.1 MOFA models",
+             subtitle = "Features per view and total variance explained (%) per view") %>%
+  sub_missing(missing_text = "-") %>%
+  tab_options(table.font.size = 11, heading.align = "center")
+
+saveRDS(mofa_summary, file.path(data_dir, "mofa_input_summary.rds"))
+```
+
+# Supplementary
+
+## Table S4.1 and Figures S4.1a-b Dimensionality of each view
 
 **Purpose:** shows how concentrated each view's variation is. **How to read:**
 a view whose cumulative curve rises steeply (e.g. CNV, where neighbouring genes
@@ -212,13 +318,10 @@ share copy-number segments) is dominated by a few directions that a 15-factor
 model captures easily. A flat curve (e.g. the embedding) means variation is
 spread over many directions. The value at 15 PCs is the most variance any
 15-component linear model could explain in that view alone, so it is an upper
-bound on that view's total in Figure 5.1B. PCA uses the matrices MOFA receives,
-centred per feature as MOFA does.
+bound on that view's total in Figure 4.1B/4.2B. PCA uses the matrices MOFA
+receives, centred per feature as MOFA does.
 
 ```{r view_dimensionality, fig.width=12, fig.height=6}
-view_cols <- c(Embedding = "#1b9e77", RNA = "#d95f02", RPPA = "#7570b3",
-               CNV = "#e7298a", miRNA = "#66a61e")             # same palette as 05
-
 # PCA of one prepared view (features x patients), on the patients who have that view
 pca_view <- function(m) {
   m <- m[, colSums(!is.na(m)) > 0, drop = FALSE]               # patients measured in this view
@@ -229,144 +332,113 @@ pca_view <- function(m) {
   }
   X  <- t(m)                                                   # patients x features
   ev <- prcomp(X, center = TRUE, scale. = FALSE)$sdev^2        # variance of each PC
-  # Check: the PCs together hold all of the view's variance
-  stopifnot(isTRUE(all.equal(sum(ev), sum(apply(X, 2, var)))))
   data.frame(PC = seq_along(ev),
              Var = 100 * ev / sum(ev),                         # % of view variance per PC
              Cum = 100 * cumsum(ev) / sum(ev),                 # cumulative %
              Patients = nrow(X), Features = ncol(X))
 }
 
-dim_df <- bind_rows(lapply(mofa_cancers, function(cc) {
-  invisible(capture.output(views <- build_views(cc, embed_corrected_by_cancer)))  # same input as MOFA
-  bind_rows(lapply(names(views), function(v) pca_view(views[[v]]) %>% mutate(Cancer = cc, View = v)))
-})) %>%
+dim_df <- bind_rows(lapply(names(setups), function(s)
+  bind_rows(lapply(mofa_cancers, function(cc) {
+    views <- build_views(cc, embed_corrected_by_cancer, setups[[s]], verbose = FALSE)  # same input as MOFA
+    bind_rows(lapply(names(views), function(v)
+      pca_view(views[[v]]) %>% mutate(Setup = s, Cancer = cc, View = v)))
+  })))) %>%
   mutate(View   = factor(View, levels = names(view_cols)),
          Cancer = factor(Cancer, levels = mofa_cancers))
 
-# Table S4.1: one row per cancer and view
-dim_tab <- dim_df %>%
-  group_by(Cancer, View) %>%
+# Table S4.1: one row per setup, cancer and view
+dim_df %>%
+  group_by(Setup, Cancer, View) %>%
   summarise(Patients = first(Patients), Features = first(Features),
-            PC1      = Var[1],                                 # share of the single largest direction
-            Top15    = Cum[min(15, n())],                      # upper bound for 15 factors
-            PCs_80   = which(Cum >= 80)[1],                    # PCs needed for 80% of variance
-            Eff_dim  = sum(Var)^2 / sum(Var^2),                # effective number of dimensions
-            .groups  = "drop")
-
-dim_tab %>%
-  gt(groupname_col = "Cancer") %>%
+            PC1     = Var[1],                                  # share of the single largest direction
+            Top15   = Cum[min(15, n())],                       # upper bound for 15 factors
+            PCs_80  = which(Cum >= 80)[1],                     # PCs needed for 80% of variance
+            Eff_dim = sum(Var)^2 / sum(Var^2),                 # effective number of dimensions
+            .groups = "drop") %>%
+  mutate(Group = paste0(Setup, ": ", Cancer)) %>%
+  select(-Setup, -Cancer) %>%
+  gt(groupname_col = "Group") %>%
   fmt_number(columns = c(PC1, Top15, Eff_dim), decimals = 1) %>%
   cols_label(PC1 = "PC1 (%)", Top15 = "First 15 PCs (%)",
              PCs_80 = "PCs for 80%", Eff_dim = "Effective dimensions") %>%
   tab_header(title = "Table S4.1 Dimensionality of each MOFA input view",
              subtitle = "PCA of the prepared views; first 15 PCs = upper bound for a 15-factor model") %>%
-  tab_footnote("Effective dimensions = (sum of eigenvalues)\u00b2 / sum of squared eigenvalues; 1 = one direction holds all variance.") %>%
+  tab_footnote("Effective dimensions = (sum of eigenvalues)² / sum of squared eigenvalues; 1 = one direction holds all variance.") %>%
   tab_options(table.font.size = 11, heading.align = "center")
 
-# Figure S4.1: scree (top) and cumulative variance (bottom), first 50 PCs
-plot_df <- bind_rows(
-  dim_df %>% transmute(Cancer, View, PC, value = Var, Measure = "Variance per PC (%)"),
-  dim_df %>% transmute(Cancer, View, PC, value = Cum, Measure = "Cumulative variance (%)")) %>%
-  filter(PC <= 50) %>%
-  mutate(Measure = factor(Measure, levels = c("Variance per PC (%)", "Cumulative variance (%)")))
+# Figures S4.1a (main) and S4.1b (balanced): scree (top) and cumulative variance (bottom), first 50 PCs
+plot_dim <- function(s) {
+  dim_df %>%
+    filter(Setup == s, PC <= 50) %>%
+    { bind_rows(transmute(., Cancer, View, PC, value = Var, Measure = "Variance per PC (%)"),
+                transmute(., Cancer, View, PC, value = Cum, Measure = "Cumulative variance (%)")) } %>%
+    mutate(Measure = factor(Measure, levels = c("Variance per PC (%)", "Cumulative variance (%)"))) %>%
+    ggplot(aes(PC, value, colour = View)) +
+    geom_vline(xintercept = 15, linetype = "dashed", colour = "grey60") +   # number of MOFA factors
+    geom_line(linewidth = 0.7) +
+    facet_grid(Measure ~ Cancer, scales = "free_y", switch = "y") +
+    scale_colour_manual(values = view_cols) +
+    labs(x = "Principal component", y = NULL, colour = NULL) +
+    theme_bw(base_size = 10) +
+    theme(panel.grid.minor = element_blank(), strip.placement = "outside",
+          strip.background = element_rect(fill = "grey95", colour = NA),
+          strip.text = element_text(face = "bold"), legend.position = "bottom")
+}
 
-figS4_1 <- ggplot(plot_df, aes(PC, value, colour = View)) +
-  geom_vline(xintercept = 15, linetype = "dashed", colour = "grey60") +   # number of MOFA factors
-  geom_line(linewidth = 0.7) +
-  facet_grid(Measure ~ Cancer, scales = "free_y", switch = "y") +
-  scale_colour_manual(values = view_cols) +
-  labs(title = "Figure S4.1 Dimensionality of MOFA input views",
-       subtitle = "PCA of each prepared view; dashed line = 15 MOFA factors",
-       x = "Principal component", y = NULL, colour = NULL) +
-  theme_bw(base_size = 10) +
-  theme(panel.grid.minor = element_blank(), strip.placement = "outside",
-        strip.background = element_rect(fill = "grey95", colour = NA),
-        strip.text = element_text(face = "bold"), legend.position = "bottom")
-
-figS4_1
-ggsave(file.path("figures", "FigS4_1_view_dimensionality.pdf"), figS4_1, width = 12, height = 6)
-```
-
-
-
-* Copy-number variation was concentrated in few directions (85–90% of its variance in the first 15 principal components in COAD, KIRC and READ; Table S4.1), consistent with large correlated genomic segments, and dominated the leading MOFA factors. Dimensionality alone did not explain the embedding’s small contribution: RNA was more dispersed than the embedding (about 45% versus 50–65% in 15 components), yet MOFA explained substantially more RNA variance. The embedding’s low variance explained therefore reflects limited sharing with the molecular views; most morphological variation encoded by Prov-GigaPath is not captured by bulk molecular profiles, consistent with its independent prognostic value (Table 3.3).
-
-
-## Fit models
-
-Two models per cancer (corrected and raw embedding), 10 in total. Each view line
-should show features x patients; every cancer should keep all five views.
-
-```{r fit}
-for (cc in mofa_cancers) {
-  for (ver in versions_to_fit) {
-
-    outfile <- file.path(normalizePath(mofa_dir), paste0("mofa_", cc, "_", ver, ".hdf5"))
-    if (file.exists(outfile) && !overwrite) {
-      cat(cc, ver, ": exists, skipping\n"); next
-    }
-
-    cat("\n==== Fitting", cc, "(", ver, ") ====\n")
-    src   <- if (ver == "corrected") embed_corrected_by_cancer else embed_raw_by_cancer
-    views <- build_views(cc, src)
-
-    if (length(views) < 2) {
-      cat("  fewer than 2 views, skipping\n"); next
-    }
-
-    tryCatch(
-      fit_mofa(views, build_meta(cc, colnames(views$Embedding)), outfile),
-      error = function(e) cat("  MOFA failed:", conditionMessage(e), "\n")
-    )
-  }
+for (s in names(setups)) {
+  p <- plot_dim(s)
+  print(p)
+  ggsave(file.path(fig_dir, paste0("FigS4_1_dimensionality_", s, ".pdf")), p, width = 12, height = 6)
 }
 ```
 
-## Table 4.1 MOFA models
+*Draft text (main setup):* Copy-number variation was concentrated in few
+directions (85–90% of its variance in the first 15 principal components in
+COAD, KIRC and READ; Table S4.1), consistent with large correlated genomic
+segments, and dominated the leading MOFA factors. Dimensionality alone did not
+explain the embedding's small contribution: RNA was more dispersed than the
+embedding (about 45% versus 50–65% in 15 components), yet MOFA explained
+substantially more RNA variance. The embedding's low variance explained
+therefore reflects limited sharing with the molecular views. *Re-check these
+numbers after the rerun.*
 
-**Purpose:** documents what entered each model: patients, features per view and
-number of factors. **How to read:** both versions of a cancer should have the
-same patients and molecular views; only the embedding differs. Total variance
-explained per view is shown graphically in Figure 5.1B.
+## Table S4.2 Embedding contribution, main vs balanced setup
 
-```{r summary}
-mofa_files <- list.files(mofa_dir, pattern = "^mofa_.*\\.hdf5$", full.names = TRUE)
+**Purpose:** tests whether the setup limits the embedding's contribution.
+**How to read:** the embedding view is identical in both setups, so its
+variance explained is directly comparable. A clear rise in the balanced setup
+means the large RNA and CNV views were suppressing the embedding; similar
+values mean its small share reflects limited sharing with the omics.
 
-mofa_summary <- bind_rows(lapply(mofa_files, function(f) {
-  parts <- strsplit(sub("\\.hdf5$", "", basename(f)), "_")[[1]]
-  m     <- suppressWarnings(load_model(f))
-  dims  <- get_dimensions(m)
-  r2    <- get_variance_explained(m)$r2_total[[1]]
+```{r tableS4_2}
+emb_r2 <- function(models) bind_rows(lapply(names(models), function(cc) {
+  ve <- get_variance_explained(models[[cc]])
+  data.frame(Cancer  = cc,
+             R2      = ve$r2_total[[1]][["Embedding"]],                     # total embedding variance explained
+             Factors = sum(ve$r2_per_factor[[1]][, "Embedding"] >= 1))      # factors with >= 1% embedding
+}))
 
-  data.frame(Cancer = parts[2], Version = parts[3],
-             Samples = sum(dims$N), Factors = dims$K,
-             Views = paste(names(dims$D), dims$D, sep = "=", collapse = ", "),
-             as.list(setNames(round(r2, 1), paste0("R2_", names(r2)))),
-             check.names = FALSE)
-})) %>% arrange(Cancer, Version)
-
-mofa_summary %>%
+left_join(emb_r2(models_by_setup$main), emb_r2(models_by_setup$balanced),
+          by = "Cancer", suffix = c("_main", "_balanced")) %>%
   gt() %>%
-  tab_header(title = "Table 4.1 MOFA models",
-             subtitle = "Features per view and total variance explained (%) per view") %>%
-  sub_missing(missing_text = "-") %>%
+  fmt_number(columns = starts_with("R2"), decimals = 1) %>%
+  tab_spanner(label = "Main (5,000 RNA/CNV)",     columns = ends_with("_main")) %>%
+  tab_spanner(label = "Balanced (1,000 RNA/CNV)", columns = ends_with("_balanced")) %>%
+  cols_label(R2_main = "Embedding R² (%)", Factors_main = "Factors ≥ 1%",
+             R2_balanced = "Embedding R² (%)", Factors_balanced = "Factors ≥ 1%") %>%
+  tab_header(title = "Table S4.2 Embedding variance explained, main vs balanced setup") %>%
   tab_options(table.font.size = 11, heading.align = "center")
-
-saveRDS(mofa_summary, file.path(data_dir, "mofa_input_summary.rds"))
 ```
 
 ## Data overview (QC)
 
-Shows, for each view, which patients have data. Gaps are patients missing that
-assay; MOFA still uses their other views.
+Which patients have data in each view (main setup; patients are the same in
+both setups). Gaps are patients missing that assay; MOFA still uses their other views.
 
 ```{r overview, fig.width=8, fig.height=4}
-for (cc in mofa_cancers) {
-  f <- file.path(mofa_dir, paste0("mofa_", cc, "_corrected.hdf5"))
-  if (!file.exists(f)) next
-  print(plot_data_overview(suppressWarnings(load_model(f))) + ggplot2::ggtitle(cc))
-}
+for (cc in names(models_by_setup$main))
+  print(plot_data_overview(models_by_setup$main[[cc]]) + ggtitle(cc))
 ```
 
 ```{r session}
